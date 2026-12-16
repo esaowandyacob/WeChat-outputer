@@ -4,9 +4,10 @@
 本程序需 root 运行（sudo ./run_gui.sh 会自动提权），全程无密码输入。
 """
 
+import sys
 from pathlib import Path
 
-from PySide6.QtCore import QProcess, Qt
+from PySide6.QtCore import QProcess, QProcessEnvironment, Qt
 from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel,
                                QLineEdit, QPlainTextEdit, QProgressBar,
                                QVBoxLayout, QWidget)
@@ -149,6 +150,10 @@ class WizardPage(QWidget):
         self.log.appendPlainText(f"$ wxwatch {' '.join(args)}")
         exe, argv = cli_invocation(args)
         self._proc = QProcess(self)
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("PYTHONUNBUFFERED", "1")
+        env.insert("PYTHONIOENCODING", "utf-8")
+        self._proc.setProcessEnvironment(env)
         self._proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self._proc.readyReadStandardOutput.connect(self._on_output)
         self._proc.finished.connect(self._on_finished)
@@ -170,8 +175,9 @@ class WizardPage(QWidget):
                 self._run_next()
                 return
             self._set_busy(False)
+            priv = "以管理员身份运行" if sys.platform == "win32" else "以 root 运行"
             self.status.setText(
-                f"❌ 执行失败（退出码 {code}）。请确认以 root 运行、微信已登录。")
+                f"❌ 执行失败（退出码 {code}）。请确认{priv}、微信已登录。")
             self.status.setStyleSheet("color:#E64545;")
             return
         self._run_next()

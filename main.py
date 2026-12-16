@@ -254,10 +254,14 @@ def cmd_status(_args):
 def main():
     if sys.platform == "darwin":
         sys.exit("macOS 请运行 python app.py。main.py 是 Linux / Windows 入口。")
-    if sys.platform == "win32":
-        # 控制台代码页（如 cp1252）无法输出中文 → 强制 UTF-8 容错，避免 print 崩溃
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    # GUI 通过管道拉起子进程时强制行缓冲，避免日志框长时间无输出；
+    # Windows 控制台代码页（如 cp1252）无法输出中文 → 同时强制 UTF-8 容错。
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            if sys.platform == "win32":
+                stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+            else:
+                stream.reconfigure(line_buffering=True)
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)

@@ -113,14 +113,17 @@ def _find_pids_by_name(exe_name: str) -> list[int]:
     try:
         entry = PROCESSENTRY32W()
         entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-        pids: list[int] = []
+        entries: list[tuple[int, int]] = []
         ok = k.Process32FirstW(snap, ctypes.byref(entry))
         while ok:
             if entry.szExeFile.lower() == exe_name.lower():
-                pids.append(entry.th32ProcessID)
+                entries.append((entry.th32ProcessID, entry.th32ParentProcessID))
             entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)  # 防御：每轮重置 dwSize
             ok = k.Process32NextW(snap, ctypes.byref(entry))
-        return pids
+        # 主进程（父进程不是同名微信进程）排在最前面，优先命中数据库密钥
+        pid_set = {pid for pid, _ in entries}
+        entries.sort(key=lambda item: (item[1] in pid_set, item[0]))
+        return [pid for pid, _ in entries]
     finally:
         k.CloseHandle(snap)
 
@@ -165,14 +168,15 @@ class _ProcessMemory:
     def __exit__(self, *exc):
         self.close()
 
-    def regions(self) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
-        """VirtualQueryEx 枚举内存区域，返回 (可写区域, 其他可读区域)。
+    def region_tiers(self) -> tuple[list[tuple[int, int]], list[tuple[int, int]], list[tuple[int, int]]]:
+        """VirtualQueryEx 枚举内存区域，返回 (私有可写, 映射可写, 其他可读)。
 
         保留已提交、含读权限、非 PAGE_GUARD 的 MEM_PRIVATE 与 MEM_MAPPED。
         不读 MEM_IMAGE（DLL 映像里没有 cipher 记录）。单块超 2GB 跳过。
-        可写区域是第一梯队，与 Linux 版的分层策略一致。
+        私有可写（进程堆）优先扫，映射可写次之，其余只读区域仅在前面无有效密钥时兜底。
         """
-        rw: list[tuple[int, int]] = []
+        private_rw: list[tuple[int, int]] = []
+        mapped_rw: list[tuple[int, int]] = []
         other: list[tuple[int, int]] = []
         mbi = MEMORY_BASIC_INFORMATION64()
         addr = 0
@@ -186,11 +190,19 @@ class _ProcessMemory:
             if (mbi.State == MEM_COMMIT and mbi.Type in (MEM_PRIVATE, MEM_MAPPED)
                     and protect in _READABLE_PROTECTS and not protect & PAGE_GUARD
                     and 0 < size <= _MAX_REGION):
-                (rw if protect in _RW_PROTECTS else other).append((base, size))
+                if protect in _RW_PROTECTS:
+                    (private_rw if mbi.Type == MEM_PRIVATE else mapped_rw).append((base, size))
+                else:
+                    other.append((base, size))
             if size == 0:
                 break  # 防御：RegionSize 异常时避免死循环
             addr = base + size
-        return rw, other
+        return private_rw, mapped_rw, other
+
+    def regions(self) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+        """兼容接口：返回 (全部可写区域, 其他可读区域)。"""
+        private_rw, mapped_rw, other = self.region_tiers()
+        return private_rw + mapped_rw, other
 
     def read_chunk(self, addr: int, size: int) -> bytes:
         """ReadProcessMemory 读一块内存；失败（页被释放等）返回空字节串。"""
@@ -200,22 +212,38 @@ class _ProcessMemory:
                                       size, ctypes.byref(read))
         return buf.raw[: read.value] if ok else b""
 
-    def scan(self, regions: list[tuple[int, int]]) -> dict[bytes, bytes]:
+    def scan(self, regions: list[tuple[int, int]],
+             *, progress_label: str | None = None) -> dict[bytes, bytes]:
         """扫描给定区域列表，返回 {salt: key}。
 
         不含 salt 的 64 位密钥留在 self.unbound，供调用方对每个库做 HMAC。
         """
         found: dict[bytes, bytes] = {}
         self.unbound: set[bytes] = set()
+        total_bytes = sum(size for _, size in regions)
+        scanned_bytes = 0
+        next_report = 128 * 1024 * 1024
         for base, size in regions:
             pos = 0
             while pos < size:
-                data = self.read_chunk(base + pos, min(_CHUNK, size - pos))
+                want = min(_CHUNK, size - pos)
+                data = self.read_chunk(base + pos, want)
                 if not data:
                     break  # 区域被释放或部分页不可读，跳过剩余部分
                 _scan_chunk(data, found, self.unbound)
+                scanned_bytes += len(data)
+                if progress_label and scanned_bytes >= next_report:
+                    print(f"    {progress_label} 已扫描 {scanned_bytes / (1024 * 1024):.0f} / "
+                          f"{total_bytes / (1024 * 1024):.0f} MB（候选 {len(found) + len(self.unbound)} 个）...",
+                          flush=True)
+                    next_report = scanned_bytes + 128 * 1024 * 1024
+                if pos + len(data) >= size:
+                    break
+                if len(data) <= _CHUNK_OVERLAP:
+                    pos += len(data)
+                    continue
                 # 重叠一整条掩码记录，避免 x'<hex>' 被切在两次读取的边界上
-                pos += max(1, len(data) - _CHUNK_OVERLAP)
+                pos += len(data) - _CHUNK_OVERLAP
         return found
 
 
@@ -227,7 +255,7 @@ def extract_keys_win(db_storage: Path, out_file: Path) -> dict:
     """
     pids = find_wechat_pids()
     db_salts = collect_db_salts(db_storage)
-    print(f"[*] 在 {db_storage} 下发现 {len(db_salts)} 个加密数据库")
+    print(f"[*] 在 {db_storage} 下发现 {len(db_salts)} 个加密数据库", flush=True)
 
     candidates: dict[bytes, bytes] = {}
     unbound: set[bytes] = set()
@@ -235,28 +263,63 @@ def extract_keys_win(db_storage: Path, out_file: Path) -> dict:
         try:
             mem = _ProcessMemory(pid)
         except PermissionError as e:
-            print(f"  [跳过] {e}")
+            print(f"  [跳过] {e}", flush=True)
             continue
-        print(f"[*] 扫描进程 {pid} 内存 ...")
         with mem:
-            rw, other = mem.regions()
-            found = mem.scan(rw)
-            unbound.update(mem.unbound)
-            print(f"[*] 可写区域扫描得到 {len(found) + len(mem.unbound)} 个候选密钥")
-            if not found and not mem.unbound:
-                print("[*] 未找到，扩大范围扫描其余可读区域（较慢）...")
-                found = mem.scan(other)
-                unbound.update(mem.unbound)
-                print(f"[*] 全量扫描得到 {len(found) + len(mem.unbound)} 个候选密钥")
-        for salt, key in found.items():
-            candidates.setdefault(salt, key)
+            private_rw, mapped_rw, _other = mem.region_tiers()
+            priv_mb = sum(s for _, s in private_rw) / (1024 * 1024)
+            print(f"[*] 扫描进程 {pid} 私有可写内存（{len(private_rw)} 段，{priv_mb:.1f} MB）...", flush=True)
+            found = mem.scan(private_rw, progress_label=f"pid={pid}")
+            unbound_pid = set(mem.unbound)
+            print(f"[*] 进程 {pid} 私有可写区得到 {len(found) + len(unbound_pid)} 个候选密钥", flush=True)
+            for salt, key in found.items():
+                candidates.setdefault(salt, key)
+            unbound.update(unbound_pid)
+            if db_salts and all(s in candidates for s in db_salts):
+                break  # 已覆盖全部本地库，不必再扫后续区域与其他子进程
+            # 仅在尚无任何候选，或当前进程已产出密钥但仍有未覆盖库时再扫映射可写区
+            if mapped_rw and ((not candidates and not unbound) or found or unbound_pid):
+                map_mb = sum(s for _, s in mapped_rw) / (1024 * 1024)
+                print(f"[*] 扫描进程 {pid} 映射可写内存（{len(mapped_rw)} 段，{map_mb:.1f} MB）...", flush=True)
+                found_map = mem.scan(mapped_rw, progress_label=f"pid={pid}")
+                unbound_map = set(mem.unbound)
+                print(f"[*] 进程 {pid} 映射可写区得到 {len(found_map) + len(unbound_map)} 个候选密钥", flush=True)
+                for salt, key in found_map.items():
+                    candidates.setdefault(salt, key)
+                unbound.update(unbound_map)
         if db_salts and all(s in candidates for s in db_salts):
-            break  # 已覆盖全部本地库，不必再扫其他微信子进程
+            break
+
+    keys = (match_keys_to_dbs(candidates, db_salts, db_storage, unbound, require_any=False)
+            if (candidates or unbound) else {})
+    if not keys:
+        print("[*] 可写区域未验证通过任何密钥，扩大范围扫描其余可读区域（较慢）...", flush=True)
+        for pid in pids:
+            try:
+                mem = _ProcessMemory(pid)
+            except PermissionError as e:
+                print(f"  [跳过] {e}", flush=True)
+                continue
+            with mem:
+                _, _, other = mem.region_tiers()
+                if not other:
+                    continue
+                other_mb = sum(s for _, s in other) / (1024 * 1024)
+                print(f"[*] 扫描进程 {pid} 其余可读内存（{len(other)} 段，{other_mb:.1f} MB）...", flush=True)
+                found = mem.scan(other, progress_label=f"pid={pid}")
+                unbound.update(mem.unbound)
+            for salt, key in found.items():
+                candidates.setdefault(salt, key)
+            if candidates or unbound:
+                keys = match_keys_to_dbs(candidates, db_salts, db_storage, unbound, require_any=False)
+                if keys:
+                    break
 
     if not candidates and not unbound:
         raise RuntimeError("内存中未找到异或掩码下的密钥记录。微信是否已登录？")
+    if not keys:
+        raise RuntimeError("没有找到任何可用密钥。")
 
-    keys = match_keys_to_dbs(candidates, db_salts, db_storage, unbound)
     write_keys_file(keys, out_file)
     return keys
 

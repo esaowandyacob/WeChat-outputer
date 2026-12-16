@@ -89,8 +89,34 @@ def mask_cipher_blob(plain: bytes, phase: int = 0) -> bytes:
     return bytes(byte ^ CIPHER_XOR_MASK[(phase + index) % size] for index, byte in enumerate(plain))
 
 
+_HEX_BYTES = frozenset(
+    (*range(0x30, 0x3A), *range(0x61, 0x67), *range(0x41, 0x47))
+)
+_HEX_TABLE = tuple(i in _HEX_BYTES for i in range(256))
+
+
+def _build_phase_tables():
+    mask = CIPHER_XOR_MASK
+    size = len(mask)
+    repeats = (_MAX_RECORD // size) + 2
+    tables = []
+    for phase in range(size):
+        rot = (mask[phase:] + mask[:phase]) * repeats
+        prefix = bytes((0x78 ^ rot[0], 0x27 ^ rot[1]))
+        h2 = frozenset(h ^ rot[2] for h in _HEX_BYTES)
+        h3 = frozenset(h ^ rot[3] for h in _HEX_BYTES)
+        h4 = frozenset(h ^ rot[4] for h in _HEX_BYTES)
+        h5 = frozenset(h ^ rot[5] for h in _HEX_BYTES)
+        h65 = frozenset(h ^ rot[65] for h in _HEX_BYTES)
+        tables.append((prefix, rot, h2, h3, h4, h5, h65))
+    return tuple(tables)
+
+
+_PHASE_TABLES = _build_phase_tables()
+
+
 def _is_hex_byte(value: int) -> bool:
-    return (0x30 <= value <= 0x39) or (0x61 <= value <= 0x66) or (0x41 <= value <= 0x46)
+    return _HEX_TABLE[value]
 
 
 def _accept_key(found: dict[bytes, bytes], unbound: set[bytes] | None,
@@ -146,29 +172,37 @@ def _scan_chunk(data: bytes, found: dict[bytes, bytes],
     不搜索明文 ``x'...'``。掩码相位是每条记录自己的，32 种对齐都要试。
     Windows 版复用本函数，保证两端匹配行为一致。
     """
-    mask = CIPHER_XOR_MASK
-    size = len(mask)
     limit = len(data)
-    for phase in range(size):
-        prefix = bytes((0x78 ^ mask[phase], 0x27 ^ mask[(phase + 1) % size]))
+    if limit < 67:
+        return
+    # 最短合法记录为 x'<64hex>'（67 字节），2 字节前缀必落在 data[0 : limit - 65]
+    search_end = limit - 65
+    hex_table = _HEX_TABLE
+    find = data.find
+    for prefix, rot, h2, h3, h4, h5, h65 in _PHASE_TABLES:
         start = 0
         while True:
-            index = data.find(prefix, start)
+            index = find(prefix, start, search_end)
             if index < 0:
                 break
             start = index + 1
-            decoded = bytearray()
+            # 合法记录的第 2..65 字节必全为 hex：先做 O(1) 预筛，过滤 99.99%+ 误命中
+            if (data[index + 2] not in h2
+                    or data[index + 3] not in h3
+                    or data[index + 4] not in h4
+                    or data[index + 5] not in h5
+                    or data[index + 65] not in h65):
+                continue
             max_len = min(_MAX_RECORD, limit - index)
-            for length in range(max_len):
-                value = data[index + length] ^ mask[(phase + length) % size]
+            decoded = bytearray(b"x'")
+            for length in range(2, max_len):
+                value = data[index + length] ^ rot[length]
                 decoded.append(value)
-                if length < 2:
-                    continue
                 if value == 0x27:
                     if length >= 66:
                         _accept_decoded(bytes(decoded), found, unbound)
                     break
-                if not _is_hex_byte(value):
+                if not hex_table[value]:
                     break
 
 
@@ -190,8 +224,13 @@ def _scan_regions(pid: int, regions) -> tuple[dict[bytes, bytes], set[bytes]]:
                 if not data:
                     break
                 _scan_chunk(data, found, unbound)
+                if pos + len(data) >= end:
+                    break
+                if len(data) <= _CHUNK_OVERLAP:
+                    pos += len(data)
+                    continue
                 # 重叠一整条记录，避免密钥被切在两块内存的边界上
-                pos += max(1, len(data) - _CHUNK_OVERLAP)
+                pos += len(data) - _CHUNK_OVERLAP
     finally:
         os.close(mem)
     return found, unbound
@@ -211,21 +250,11 @@ def collect_db_salts(db_storage: Path) -> dict[bytes, Path]:
     return salts
 
 
-def verify_key(db_path: Path, key: bytes) -> bool:
-    """手工校验 page 1 HMAC（标准 SQLCipher 4 布局）：
-
-    HMAC key = PBKDF2-HMAC-SHA512(raw_key, salt ^ 0x3a, 2, 32)
-    HMAC 输入 = 密文页内容(16..4016) + IV(4016..4032) + pgno(4B LE)
-    只需读文件头 4KB，不用拷贝整库，避免大库截断导致的误判。
-    """
+def _verify_page(page: bytes, key: bytes) -> bool:
+    """对已读取的 page 1（4KB）校验 SQLCipher 4 HMAC。"""
     import hashlib
     import hmac as hmac_mod
 
-    try:
-        with open(db_path, "rb") as f:
-            page = f.read(4096)
-    except OSError:
-        return False
     if len(page) < 4096:
         return False
     salt = page[:16]
@@ -238,8 +267,24 @@ def verify_key(db_path: Path, key: bytes) -> bool:
     return hmac_mod.compare_digest(mac, stored_mac)
 
 
+def verify_key(db_path: Path, key: bytes) -> bool:
+    """手工校验 page 1 HMAC（标准 SQLCipher 4 布局）：
+
+    HMAC key = PBKDF2-HMAC-SHA512(raw_key, salt ^ 0x3a, 2, 32)
+    HMAC 输入 = 密文页内容(16..4016) + IV(4016..4032) + pgno(4B LE)
+    只需读文件头 4KB，不用拷贝整库，避免大库截断导致的误判。
+    """
+    try:
+        with open(db_path, "rb") as f:
+            page = f.read(4096)
+    except OSError:
+        return False
+    return _verify_page(page, key)
+
+
 def match_keys_to_dbs(candidates: dict[bytes, bytes], db_salts: dict[bytes, Path],
-                      db_storage: Path, unbound: set[bytes] | None = None) -> dict:
+                      db_storage: Path, unbound: set[bytes] | None = None,
+                      *, require_any: bool = True) -> dict:
     """把内存候选匹配到本地库并逐一 HMAC 验证，返回 keys 字典。
 
     旧格式候选已带 salt。新格式只有密钥，要对每个尚未配对的库试 HMAC。
@@ -248,17 +293,27 @@ def match_keys_to_dbs(candidates: dict[bytes, bytes], db_salts: dict[bytes, Path
     """
     keys: dict[str, dict] = {}
     unmatched = dict(candidates)
+    pages: dict[Path, bytes] = {}
+    for db_path in db_salts.values():
+        try:
+            with open(db_path, "rb") as f:
+                page = f.read(4096)
+        except OSError:
+            continue
+        if len(page) == 4096:
+            pages[db_path] = page
     for salt, db_path in db_salts.items():
         key = candidates.get(salt)
         if key is None:
             continue
         unmatched.pop(salt, None)
         rel = db_path.relative_to(db_storage).as_posix()
-        if verify_key(db_path, key):
+        page = pages.get(db_path)
+        if page is not None and _verify_page(page, key):
             keys[rel] = {"key": key.hex(), "salt": salt.hex()}
-            print(f"  [OK] {rel}")
+            print(f"  [OK] {rel}", flush=True)
         else:
-            print(f"  [FAIL] {rel} salt 匹配但验证失败")
+            print(f"  [FAIL] {rel} salt 匹配但验证失败", flush=True)
     unbound_left = 0
     for key in unbound or ():
         hit = False
@@ -266,20 +321,21 @@ def match_keys_to_dbs(candidates: dict[bytes, bytes], db_salts: dict[bytes, Path
             rel = db_path.relative_to(db_storage).as_posix()
             if rel in keys:
                 continue
-            if not verify_key(db_path, key):
+            page = pages.get(db_path)
+            if page is None or not _verify_page(page, key):
                 continue
             keys[rel] = {"key": key.hex(), "salt": salt.hex()}
-            print(f"  [OK] {rel}")
+            print(f"  [OK] {rel}", flush=True)
             hit = True
         if not hit:
             unbound_left += 1
     if unmatched or unbound_left:
-        print(f"[*] {len(unmatched) + unbound_left} 个候选未匹配到本地数据库（可能属于其他库）")
+        print(f"[*] {len(unmatched) + unbound_left} 个候选未匹配到本地数据库（可能属于其他库）", flush=True)
     missing = len(db_salts) - len(keys)
     if missing:
         print(f"[*] 还有 {missing} 个库没有通过 page-1 HMAC。"
-              "这些库的密钥不在当前进程的异或掩码记录里。")
-    if not keys:
+              "这些库的密钥不在当前进程的异或掩码记录里。", flush=True)
+    if not keys and require_any:
         raise RuntimeError("没有找到任何可用密钥。")
     return keys
 

@@ -106,10 +106,14 @@ class MainWindow(QMainWindow):
             return
         if sys.platform != "linux":
             return
-        from PySide6.QtCore import QProcess
+        from PySide6.QtCore import QProcess, QProcessEnvironment
         from wxwatch.gui.backend import cli_invocation
         exe, argv = cli_invocation(["watch-image-key"])
         self._imgkey_proc = QProcess(self)
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("PYTHONUNBUFFERED", "1")
+        env.insert("PYTHONIOENCODING", "utf-8")
+        self._imgkey_proc.setProcessEnvironment(env)
         self._imgkey_proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self._imgkey_proc.finished.connect(self._on_imgkey_done)
         self._imgkey_proc.start(exe, argv)

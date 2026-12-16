@@ -98,6 +98,33 @@ def test_keyscan_win_matching() -> None:
     _assert_straddle()
 
 
+def test_scan_does_not_repeat_region_tail() -> None:
+    """回归：小于 _CHUNK 的区域一次读完即应结束，不能在末尾逐字节重复读 195 次。"""
+    blob = make_blob()
+    calls: list[tuple[int, int]] = []
+    mem = object.__new__(keyscan_win._ProcessMemory)
+
+    def counting_read(addr: int, size: int) -> bytes:
+        calls.append((addr, size))
+        return blob[addr:addr + size]
+
+    mem.read_chunk = counting_read
+    got = mem.scan([(0, len(blob))])
+    assert len(got) == 2
+    assert len(calls) == 1, f"单块区域应只读 1 次，实际读了 {len(calls)} 次"
+
+    # 跨两块区域时也只需读 2 次，不会在尾段退化成逐字节扫描
+    calls.clear()
+    old_chunk = keyscan_win._CHUNK
+    try:
+        keyscan_win._CHUNK = 260
+        got2 = mem.scan([(0, len(blob))])
+    finally:
+        keyscan_win._CHUNK = old_chunk
+    assert len(got2) == 2
+    assert len(calls) <= 3, f"跨块区域读取次数异常: {len(calls)}"
+
+
 def main():
     if sys.platform != "win32":
         # 平台门禁：非 Windows 上 import 成功，调 Win32 函数抛 RuntimeError 而非 AttributeError
