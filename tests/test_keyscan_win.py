@@ -113,16 +113,40 @@ def test_scan_does_not_repeat_region_tail() -> None:
     assert len(got) == 2
     assert len(calls) == 1, f"单块区域应只读 1 次，实际读了 {len(calls)} 次"
 
-    # 跨两块区域时也只需读 2 次，不会在尾段退化成逐字节扫描
+    # 跨两块区域时只按步长推进（chunk - overlap），绝不在尾段退化成逐字节扫描
     calls.clear()
     old_chunk = keyscan_win._CHUNK
     try:
-        keyscan_win._CHUNK = 260
+        keyscan_win._CHUNK = 400
         got2 = mem.scan([(0, len(blob))])
     finally:
         keyscan_win._CHUNK = old_chunk
     assert len(got2) == 2
-    assert len(calls) <= 3, f"跨块区域读取次数异常: {len(calls)}"
+    assert len(calls) == 2, f"跨两块区域应只读 2 次，实际读了 {len(calls)} 次: {calls}"
+    assert calls[-1][0] + calls[-1][1] == len(blob)
+
+
+def test_scan_chunk_all_32_phases_and_overlapping_prefix() -> None:
+    """验证单遍正则扫描覆盖全部 32 个相位、最短 67 字节边界及重叠前缀。"""
+    for phase in range(len(keyscan.CIPHER_XOR_MASK)):
+        key_hex = f"{phase:02x}" * 32
+        salt_hex = f"{(phase + 1) & 0xFF:02x}" * 16
+        # 最短合法记录（67 字节，恰好贴齐块尾）
+        short_rec = keyscan.mask_cipher_blob(f"x'{key_hex}'".encode(), phase)
+        found_s: dict[bytes, bytes] = {}
+        unbound_s: set[bytes] = set()
+        keyscan._scan_chunk(short_rec, found_s, unbound_s)
+        assert bytes.fromhex(key_hex) in unbound_s, f"phase={phase} 最短记录漏检"
+
+        # 在合法记录前塞一个同相位的 2 字节假前缀（造成 4 字节正则命中偏移重叠）
+        full_rec = keyscan.mask_cipher_blob(f"x'{key_hex}{salt_hex}'".encode(), phase)
+        decoy = full_rec[:2]  # 让 decoy + full_rec[:2] 落在同一 4 字节窗口内
+        found_o: dict[bytes, bytes] = {}
+        unbound_o: set[bytes] = set()
+        keyscan._scan_chunk(decoy + full_rec, found_o, unbound_o)
+        assert found_o.get(bytes.fromhex(salt_hex)) == bytes.fromhex(key_hex), (
+            f"phase={phase} 重叠前缀漏检"
+        )
 
 
 def main():

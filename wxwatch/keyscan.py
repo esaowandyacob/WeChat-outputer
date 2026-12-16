@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import sys
 from pathlib import Path
@@ -95,24 +96,43 @@ _HEX_BYTES = frozenset(
 _HEX_TABLE = tuple(i in _HEX_BYTES for i in range(256))
 
 
-def _build_phase_tables():
+def _build_scan_structures():
     mask = CIPHER_XOR_MASK
     size = len(mask)
     repeats = (_MAX_RECORD // size) + 2
-    tables = []
+
+    def _byte_class(values: frozenset[int]) -> bytes:
+        return b"[" + b"".join(re.escape(bytes([b])) for b in sorted(values)) + b"]"
+
+    by_b0: dict[int, list[bytes]] = {}
+    by_prefix: dict[int, list[tuple]] = {}
     for phase in range(size):
         rot = (mask[phase:] + mask[:phase]) * repeats
-        prefix = bytes((0x78 ^ rot[0], 0x27 ^ rot[1]))
+        b0 = 0x78 ^ rot[0]
+        b1 = 0x27 ^ rot[1]
         h2 = frozenset(h ^ rot[2] for h in _HEX_BYTES)
         h3 = frozenset(h ^ rot[3] for h in _HEX_BYTES)
         h4 = frozenset(h ^ rot[4] for h in _HEX_BYTES)
         h5 = frozenset(h ^ rot[5] for h in _HEX_BYTES)
         h65 = frozenset(h ^ rot[65] for h in _HEX_BYTES)
-        tables.append((prefix, rot, h2, h3, h4, h5, h65))
-    return tuple(tables)
+        by_b0.setdefault(b0, []).append(
+            re.escape(bytes([b1])) + _byte_class(h2) + _byte_class(h3)
+        )
+        by_prefix.setdefault((b0 << 8) | b1, []).append((rot, h2, h3, h4, h5, h65))
+
+    branches = []
+    for b0, subs in sorted(by_b0.items()):
+        b0_esc = re.escape(bytes([b0]))
+        if len(subs) == 1:
+            branches.append(b0_esc + subs[0])
+        else:
+            branches.append(b0_esc + b"(?:" + b"|".join(subs) + b")")
+    scan_re = re.compile(b"|".join(branches))
+    prefix_map = {k: tuple(v) for k, v in by_prefix.items()}
+    return scan_re, prefix_map
 
 
-_PHASE_TABLES = _build_phase_tables()
+_SCAN_RE, _PREFIX_PHASES = _build_scan_structures()
 
 
 def _is_hex_byte(value: int) -> bool:
@@ -175,35 +195,43 @@ def _scan_chunk(data: bytes, found: dict[bytes, bytes],
     limit = len(data)
     if limit < 67:
         return
-    # 最短合法记录为 x'<64hex>'（67 字节），2 字节前缀必落在 data[0 : limit - 65]
-    search_end = limit - 65
+    # 最短合法记录为 x'<64hex>'（67 字节），起点 idx <= limit - 67，
+    # 4 字节前缀必落在 data[0 : limit - 63]。
+    # 单次 C 引擎正则扫完 32 相位，并对每个 4 字节命中补查后 3 个起始偏移，
+    # 保证即使前缀重叠也不漏检，同时吞吐量比 32 轮 bytes.find 快 10 倍以上。
+    max_start = limit - 66
     hex_table = _HEX_TABLE
-    find = data.find
-    for prefix, rot, h2, h3, h4, h5, h65 in _PHASE_TABLES:
-        start = 0
-        while True:
-            index = find(prefix, start, search_end)
-            if index < 0:
-                break
-            start = index + 1
-            # 合法记录的第 2..65 字节必全为 hex：先做 O(1) 预筛，过滤 99.99%+ 误命中
-            if (data[index + 2] not in h2
-                    or data[index + 3] not in h3
-                    or data[index + 4] not in h4
-                    or data[index + 5] not in h5
-                    or data[index + 65] not in h65):
+    prefix_map = _PREFIX_PHASES
+    for match in _SCAN_RE.finditer(data, 0, limit - 63):
+        m = match.start()
+        end = m + 4 if m + 4 < max_start else max_start
+        for index in range(m, end):
+            phases = prefix_map.get((data[index] << 8) | data[index + 1])
+            if phases is None:
                 continue
-            max_len = min(_MAX_RECORD, limit - index)
-            decoded = bytearray(b"x'")
-            for length in range(2, max_len):
-                value = data[index + length] ^ rot[length]
-                decoded.append(value)
-                if value == 0x27:
-                    if length >= 66:
-                        _accept_decoded(bytes(decoded), found, unbound)
-                    break
-                if not hex_table[value]:
-                    break
+            b2 = data[index + 2]
+            b3 = data[index + 3]
+            b4 = data[index + 4]
+            b5 = data[index + 5]
+            b65 = data[index + 65]
+            for rot, h2, h3, h4, h5, h65 in phases:
+                if (b2 not in h2
+                        or b3 not in h3
+                        or b4 not in h4
+                        or b5 not in h5
+                        or b65 not in h65):
+                    continue
+                max_len = min(_MAX_RECORD, limit - index)
+                decoded = bytearray(b"x'")
+                for length in range(2, max_len):
+                    value = data[index + length] ^ rot[length]
+                    decoded.append(value)
+                    if value == 0x27:
+                        if length >= 66:
+                            _accept_decoded(bytes(decoded), found, unbound)
+                        break
+                    if not hex_table[value]:
+                        break
 
 
 def _scan_regions(pid: int, regions) -> tuple[dict[bytes, bytes], set[bytes]]:
