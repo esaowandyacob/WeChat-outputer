@@ -5,25 +5,72 @@
 
 import sys as _sys
 from pathlib import Path as _Path
+from PyInstaller.utils.hooks import collect_all as _collect_all
+
+_ROOT = _Path(SPECPATH).resolve()
+_datas = []
+for _asset in ('wechat_export.png', 'wechat_export.ico'):
+    _p = _ROOT / 'assets' / _asset
+    if _p.is_file():
+        _datas.append((str(_p), 'assets'))
+
+_binaries = []
+_hiddenimports = [
+    'wxwatch',
+    'wxwatch.dataroot',
+    'wxwatch.decryptor',
+    'wxwatch.emoji',
+    'wxwatch.imagedat',
+    'wxwatch.imagekey',
+    'wxwatch.keyscan',
+    'wxwatch.keyscan_win',
+    'wxwatch.mediacollect',
+    'wxwatch.parser',
+    'wxwatch.watcher',
+    'wxwatch.gui',
+    'wxwatch.gui.app',
+    'wxwatch.gui.backend',
+    'wxwatch.gui.logbus',
+    'wxwatch.gui.main_window',
+    'wxwatch.gui.page_conversations',
+    'wxwatch.gui.page_export',
+    'wxwatch.gui.page_home',
+    'wxwatch.gui.page_live',
+    'wxwatch.gui.page_log',
+    'wxwatch.gui.page_search',
+    'wxwatch.gui.page_wizard',
+    'wxwatch.gui.privilege',
+    'wxwatch.gui.style',
+    'wxwatch.gui.widgets',
+]
+for _pkg in ('sqlcipher3', 'zstandard', 'Crypto'):
+    _pd, _pb, _ph = _collect_all(_pkg)
+    _datas += _pd
+    _binaries += _pb
+    _hiddenimports += _ph
+
+if _sys.platform == 'win32':
+    # 兼容旧环境用替换版 sqlite3.dll + libcrypto-3-x64.dll 的构建方式；
+    # 使用 sqlcipher3 预编译 wheel 时不需要额外 OpenSSL DLL。
+    _pydir = _Path(_sys.executable).parent
+    _libcrypto = _pydir / 'libcrypto-3-x64.dll'
+    if _libcrypto.is_file():
+        _binaries.append((str(_libcrypto), '.'))
+
+_icon_path = _ROOT / 'assets' / 'wechat_export.ico'
+_exe_icon = str(_icon_path) if (_sys.platform == 'win32' and _icon_path.is_file()) else None
 
 a = Analysis(
     ['main.py'],
-    pathex=[],
-    binaries=[],
-    datas=[],
-    hiddenimports=[],
+    pathex=[str(_ROOT)],
+    binaries=_binaries,
+    datas=_datas,
+    hiddenimports=_hiddenimports,
     hookspath=[],
     runtime_hooks=[],
-    excludes=['tkinter', 'PyQt5', 'PyQt6', 'PySide2'],
+    excludes=['tkinter', 'PyQt5', 'PyQt6', 'PySide2', 'pytest', 'IPython'],
     noarchive=False,
 )
-if _sys.platform == 'win32':
-    # Windows 用标准库 sqlite3 + 捆绑的 SQLCipher 版 sqlite3.dll（构建环境 python
-    # 目录里的 sqlite3.dll 已被替换为该版本，会随 _sqlite3.pyd 自动收集）；
-    # 其 OpenSSL 依赖需显式带上。
-    _pydir = _Path(_sys.executable).parent
-    a.binaries += [('libcrypto-3-x64.dll',
-                    str(_pydir / 'libcrypto-3-x64.dll'), 'BINARY')]
 pyz = PYZ(a.pure)
 
 exe = EXE(
@@ -39,6 +86,7 @@ exe = EXE(
     upx=False,          # 不用 UPX：杀软误报高、启动还要先解压
     console=True,       # 保留控制台：CLI 子命令（extract-keys 等）输出可见
     uac_admin=True,     # Windows：双击自动请求管理员（读取进程内存必需）
+    icon=_exe_icon,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,

@@ -20,6 +20,7 @@ CONFIG_FILE = PROJECT / "config.json"
 MIRROR_DIR = PROJECT / "mirror"
 OUTPUT_DIR = PROJECT / "output"
 THUMB_CACHE = OUTPUT_DIR / ".thumbcache"
+EMOJI_CACHE = OUTPUT_DIR / ".emojicache"
 
 
 def cli_invocation(args: list[str]) -> tuple[str, list[str]]:
@@ -125,11 +126,30 @@ class Backend:
         cache.write_bytes(raw)
         return str(cache)
 
+    def resolve_emoji(self, msg: dict, *, allow_network: bool = True) -> str | None:
+        """解析并缓存微信表情（GIF/PNG/WEBP/JPG），返回本地文件路径。"""
+        from wxwatch.emoji import resolve_emoji_file
+
+        try:
+            emo_index = self.parser.emoticon_index()
+        except Exception:
+            emo_index = None
+        p = resolve_emoji_file(
+            msg,
+            EMOJI_CACHE,
+            emoticon_index=emo_index,
+            allow_network=allow_network,
+        )
+        return str(p) if p else None
+
     def media_preview_for(self, msg: dict) -> tuple[str | None, str | None]:
         """返回 (预览路径, 点击打开路径)。
 
-        优先级：微信自身的解码缓存 temp/ImageUtils/<md5>{_h,}.jpg（看过就有，明文）
+        优先级：表情缓存/CDN → 微信自身解码缓存 temp/ImageUtils/<md5>{_h,}.jpg
         → 视频 _thumb.jpg → 解密 .dat（需对应格式密钥）。"""
+        if msg.get("type") in ("emoji", "appmsg/emoji"):
+            p = self.resolve_emoji(msg)
+            return (p, p) if p else (None, None)
         cache_dir = self.db_storage.parent / "temp" / "ImageUtils"
         md5v = msg.get("media_md5")
         if md5v:
@@ -376,8 +396,27 @@ def fmt_ts(ts) -> str:
         return str(ts)
 
 
+_PREVIEW_TYPE_LABELS = {
+    "image": "图片",
+    "video": "视频",
+    "voice": "语音",
+    "emoji": "表情",
+    "appmsg/emoji": "表情",
+    "location": "位置",
+    "card": "名片",
+    "voip": "通话",
+    "system": "系统消息",
+    "pat": "拍一拍",
+}
+
+
 def msg_preview(msg: dict, maxlen: int = 60) -> str:
-    if msg.get("content"):
+    mtype = str(msg.get("type") or "")
+    if mtype in ("emoji", "appmsg/emoji"):
+        from wxwatch.emoji import emoji_label
+
+        p = emoji_label(msg)
+    elif msg.get("content"):
         p = str(msg["content"])
         # voip/系统消息是 XML，提取 CDATA 里的可读文本
         if p.startswith("<"):
@@ -386,14 +425,14 @@ def msg_preview(msg: dict, maxlen: int = 60) -> str:
             if m:
                 p = m.group(1)
             elif p.lstrip().startswith(("<voipmsg", "<sysmsg")):
-                p = f"[{msg.get('type', '系统')}]"
+                p = f"[{_PREVIEW_TYPE_LABELS.get(mtype, mtype or '系统')}]"
     elif msg.get("title"):
-        p = f"[{msg['type'].split('/')[-1]}] {msg['title']}"
+        p = f"[{mtype.split('/')[-1] or '分享'}] {msg['title']}"
     elif msg.get("file"):
         p = f"[文件] {msg['file'].get('name')}"
     elif msg.get("quote"):
         p = f"[引用] {msg['quote'].get('content')}"
     else:
-        p = f"[{msg.get('type', '?')}]"
+        p = f"[{_PREVIEW_TYPE_LABELS.get(mtype, mtype or '?')}]"
     p = " ".join(str(p).split())
     return p[:maxlen] + "…" if len(p) > maxlen else p

@@ -15,20 +15,29 @@ class _LoadWorker(QThread):
     def __init__(self, backend, talker, limit):
         super().__init__()
         self.backend, self.talker, self.limit = backend, talker, limit
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
 
     def run(self):
         try:
             msgs = self.backend.messages_for(self.talker, limit=self.limit)
         except Exception:
             msgs = []
+        if self._cancel:
+            return
         self._resolve_media(msgs)
-        self.done.emit(self.talker, msgs)
+        if not self._cancel:
+            self.done.emit(self.talker, msgs)
 
     def _resolve_media(self, msgs: list[dict]):
-        """在 worker 线程里把媒体消息的预览路径解析好（.dat 解密较慢，不能卡 UI）。
+        """在 worker 线程里把媒体与表情消息的预览路径解析好（.dat 解密与表情下载不能卡 UI）。
         结果写入 msg["_preview_path"]（缩略图）与 msg["_open_path"]（点击打开）。"""
         for m in msgs:
-            if m.get("type") not in ("image", "video", "emoji"):
+            if self._cancel:
+                return
+            if m.get("type") not in ("image", "video", "emoji", "appmsg/emoji"):
                 continue
             try:
                 preview, open_path = self.backend.media_preview_for(m)
@@ -81,6 +90,7 @@ class ConversationsPage(QWidget):
         ll.setContentsMargins(0, 0, 0, 0)
         row = QHBoxLayout()
         self.filter_edit = QLineEdit(placeholderText="搜索会话名称…")
+        self.filter_edit.setClearButtonEnabled(True)
         self.filter_edit.textChanged.connect(self._render_list)
         btn_refresh = make_button("刷新", "secondary")
         btn_refresh.clicked.connect(self.refresh)
@@ -107,11 +117,14 @@ class ConversationsPage(QWidget):
         top.addWidget(self.btn_more)
         rl.addLayout(top)
         self.msg_area = QScrollArea(widgetResizable=True)
-        self.msg_area.setStyleSheet("QScrollArea{background:#F5F6F7; border:1px solid #E4E6EB; border-radius:8px;}")
+        self.msg_area.setStyleSheet(
+            "QScrollArea{background:#ECEFF4; border:1px solid #E5E8EF; border-radius:12px;}"
+        )
         self.msg_box = QWidget()
+        self.msg_box.setStyleSheet("background:#ECEFF4;")
         self.msg_lay = QVBoxLayout(self.msg_box)
-        self.msg_lay.setContentsMargins(4, 8, 4, 8)
-        self.msg_lay.setSpacing(2)
+        self.msg_lay.setContentsMargins(8, 12, 8, 12)
+        self.msg_lay.setSpacing(4)
         self.msg_lay.addStretch(1)
         self.msg_area.setWidget(self.msg_box)
         rl.addWidget(self.msg_area, 1)
@@ -204,7 +217,7 @@ class ConversationsPage(QWidget):
             return
         self.chat_title.setText("加载中…")
         if self._worker and self._worker.isRunning():
-            self._worker.terminate()
+            self._worker.cancel()
         self._worker = _LoadWorker(b, self._current, self._limit)
         self._worker.done.connect(self._render_msgs)
         self._worker.start()
@@ -238,3 +251,10 @@ class ConversationsPage(QWidget):
     def _scroll_bottom(self):
         sb = self.msg_area.verticalScrollBar()
         sb.setValue(sb.maximum())
+
+    def on_close(self):
+        if self._worker and self._worker.isRunning():
+            self._worker.cancel()
+            self._worker.wait(3000)
+        if self._sess_worker and self._sess_worker.isRunning():
+            self._sess_worker.wait(3000)

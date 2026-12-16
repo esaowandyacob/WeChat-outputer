@@ -1,21 +1,42 @@
 """主窗口：左侧导航 + 页面堆栈。"""
 
+import sys
+from pathlib import Path
+
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QListWidget,
                                QListWidgetItem, QMainWindow, QStackedWidget,
                                QVBoxLayout, QWidget)
 
+from wxwatch import __version__
 from wxwatch.gui import logbus
 from wxwatch.gui.backend import Backend
 from wxwatch.gui.style import STYLESHEET
+
+_NAV_ICONS = {
+    "主页": "🏠",
+    "会话": "💬",
+    "导出记录": "📦",
+    "消息查询": "🔍",
+    "实时监听": "📡",
+    "运行日志": "📋",
+}
 
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("wxwatch · 微信消息解析与监听")
-        self.resize(1280, 800)
+        self.setWindowTitle(f"wxwatch v{__version__} · 微信聊天记录工具")
+        self.resize(1320, 840)
+        self.setMinimumSize(980, 660)
         self.setStyleSheet(STYLESHEET)
+        icon_base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent.parent))
+        for icon_name in ("wechat_export.png", "wechat_export.ico"):
+            icon_file = icon_base / "assets" / icon_name
+            if icon_file.is_file():
+                self.setWindowIcon(QIcon(str(icon_file)))
+                break
 
         self._backend: Backend | None = None
         self._backend_error: str | None = None
@@ -37,14 +58,43 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
 
-        # 侧边栏（窗口标题已带名称，不再放 logo，避免多层样式冲突）
+        # 侧边栏：品牌头 + 导航菜单 + 底部版本说明
         side = QFrame(objectName="sidebar")
-        side.setFixedWidth(190)
+        side.setFixedWidth(212)
         sl = QVBoxLayout(side)
-        sl.setContentsMargins(0, 8, 0, 8)
+        sl.setContentsMargins(0, 14, 0, 12)
+        sl.setSpacing(6)
+
+        brand = QWidget(objectName="brandBox")
+        bl = QHBoxLayout(brand)
+        bl.setContentsMargins(16, 4, 14, 12)
+        bl.setSpacing(10)
+        logo = QLabel("W", objectName="brandLogo")
+        logo.setFixedSize(34, 34)
+        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        btext = QVBoxLayout()
+        btext.setSpacing(2)
+        top_brand = QHBoxLayout()
+        top_brand.setSpacing(6)
+        btitle = QLabel("wxwatch", objectName="brandTitle")
+        bver = QLabel(f"v{__version__}", objectName="brandVer")
+        top_brand.addWidget(btitle)
+        top_brand.addWidget(bver)
+        top_brand.addStretch(1)
+        bsub = QLabel("微信 4.x 本地聊天工具", objectName="brandSub")
+        btext.addLayout(top_brand)
+        btext.addWidget(bsub)
+        bl.addWidget(logo)
+        bl.addLayout(btext, 1)
+        sl.addWidget(brand)
+
         nav = QListWidget(objectName="navList")
+        nav.setSpacing(2)
         sl.addWidget(nav, 1)
         self._nav = nav
+
+        footer = QLabel("仅本机处理 · 不上传数据", objectName="sideFooter")
+        sl.addWidget(footer)
 
         # 右侧
         right = QWidget()
@@ -52,9 +102,10 @@ class MainWindow(QMainWindow):
         rl.setContentsMargins(0, 0, 0, 0)
         rl.setSpacing(0)
         header = QFrame(objectName="header")
+        header.setFixedHeight(58)
         hl = QHBoxLayout(header)
         hl.setContentsMargins(0, 0, 0, 0)
-        self._title = QLabel("会话", objectName="headerTitle")
+        self._title = QLabel("主页", objectName="headerTitle")
         self._status = QLabel("", objectName="headerStatus")
         hl.addWidget(self._title, 1)
         hl.addWidget(self._status)
@@ -82,7 +133,8 @@ class MainWindow(QMainWindow):
             ("运行日志", LogPage(self)),
         ]
         for name, page in self._pages:
-            QListWidgetItem(name, nav)
+            icon = _NAV_ICONS.get(name, "•")
+            QListWidgetItem(f"{icon}   {name}", nav)
             self._stack.addWidget(page)
         nav.currentRowChanged.connect(self._on_nav)
         nav.setCurrentRow(0)
@@ -207,10 +259,12 @@ class MainWindow(QMainWindow):
             elif self._imgkey_proc is not None:
                 txt += " · 图片密钥抓取中"
             self._status.setText(txt)
-            self._status.setStyleSheet("color:#07C160; padding-right:16px;")
+            self._status.setProperty("ready", True)
         else:
             self._status.setText("● 未就绪")
-            self._status.setStyleSheet("color:#E64545; padding-right:16px;")
+            self._status.setProperty("ready", False)
+        self._status.style().unpolish(self._status)
+        self._status.style().polish(self._status)
 
     def _on_nav(self, row: int):
         if row < 0:

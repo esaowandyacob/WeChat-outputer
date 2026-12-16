@@ -5,10 +5,22 @@
 """
 
 import sys
+from pathlib import Path
 
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
+from wxwatch import __version__
 from wxwatch.gui.main_window import MainWindow
+
+
+def _app_icon_path() -> Path | None:
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent.parent))
+    for name in ("wechat_export.png", "wechat_export.ico"):
+        p = base / "assets" / name
+        if p.is_file():
+            return p
+    return None
 
 
 def run():
@@ -31,7 +43,11 @@ def run():
 
     app = QApplication(sys.argv)
     app.setApplicationName("wxwatch")
+    app.setApplicationVersion(__version__)
     app.setOrganizationName("wxwatch")
+    icon_path = _app_icon_path()
+    if icon_path is not None:
+        app.setWindowIcon(QIcon(str(icon_path)))
     win = MainWindow()
     win.show()
     sys.exit(app.exec())

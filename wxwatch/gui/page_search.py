@@ -17,7 +17,7 @@ _TYPE_NAMES = {"全部": "全部类型", "text": "文字", "image": "图片", "v
                "voice": "语音", "emoji": "表情", "appmsg/file": "文件",
                "appmsg/link": "链接", "appmsg/quote": "引用", "appmsg/miniapp": "小程序",
                "appmsg/channels": "视频号", "system": "系统", "location": "位置"}
-_MEDIA_TYPES = ("image", "video", "emoji")
+_MEDIA_TYPES = ("image", "video", "emoji", "appmsg/emoji")
 
 
 class _SearchWorker(QThread):
@@ -70,6 +70,7 @@ class SearchPage(QWidget):
         cl = QHBoxLayout(card)
         cl.setContentsMargins(16, 12, 16, 12)
         self.kw_edit = QLineEdit(placeholderText="关键词（留空 = 浏览最近消息）…")
+        self.kw_edit.setClearButtonEnabled(True)
         self.kw_edit.returnPressed.connect(self.start_search)
         self.chat_combo = QComboBox()
         self.chat_combo.setMinimumWidth(200)

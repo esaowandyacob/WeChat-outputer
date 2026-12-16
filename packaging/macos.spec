@@ -20,6 +20,7 @@ hiddenimports = [
     "wxwatch.imagedat",
     "wxwatch.imagekey",
     "wxwatch.decryptor",
+    "wxwatch.emoji",
 ]
 for package in ("sqlcipher3", "zstandard", "Crypto", "fpdf", "PIL"):
     package_datas, package_binaries, package_hidden = collect_all(package)
@@ -75,7 +76,7 @@ app = BUNDLE(
     info_plist={
         "CFBundleName": "WeChatExport",
         "CFBundleDisplayName": "微信聊天记录导出",
-        "CFBundleShortVersionString": "1.0.0",
+        "CFBundleShortVersionString": "1.1.0",
         "NSHighResolutionCapable": True,
         "LSMinimumSystemVersion": "12.0",
     },

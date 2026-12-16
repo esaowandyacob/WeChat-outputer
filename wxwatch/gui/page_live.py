@@ -70,6 +70,7 @@ class LivePage(QWidget):
         frow.addWidget(self.chat_combo, 1)
         frow.addWidget(QLabel("发言人"))
         self.sender_edit = QLineEdit(placeholderText="留空 = 全部（按昵称/微信号模糊匹配）")
+        self.sender_edit.setClearButtonEnabled(True)
         frow.addWidget(self.sender_edit, 1)
         lay.addLayout(frow)
 
@@ -190,8 +191,8 @@ class LivePage(QWidget):
         self.count_label.setText(txt)
 
     def _content_cell(self, m: dict):
-        """图片消息尽量显示缩略图 + 文字预览；任一环节失败静默回退纯文字。"""
-        if m.get("type") == "image":
+        """图片/表情消息尽量显示缩略图 + 文字预览；任一环节失败静默回退纯文字。"""
+        if m.get("type") in ("image", "emoji", "appmsg/emoji"):
             try:
                 backend = self.main.backend
                 preview = backend.media_preview_for(m)[0] if backend else None

@@ -12,9 +12,10 @@ from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel,
                                QLineEdit, QPlainTextEdit, QProgressBar,
                                QVBoxLayout, QWidget)
 
+from wxwatch import __version__
 from wxwatch.gui.backend import cli_invocation
 from wxwatch.gui.page_home import check_db_storage, detect_db_storage
-from wxwatch.gui.widgets import make_button
+from wxwatch.gui.widgets import make_button, make_step_badge
 
 
 class WizardPage(QWidget):
@@ -29,25 +30,38 @@ class WizardPage(QWidget):
         mid = QHBoxLayout()
         mid.addStretch(1)
         card = QFrame(objectName="card")
-        card.setFixedWidth(540)
+        card.setFixedWidth(560)
         mid.addWidget(card)
         mid.addStretch(1)
         outer.addLayout(mid)
         outer.addStretch(2)
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(28, 24, 28, 24)
-        lay.setSpacing(10)
+        lay.setContentsMargins(30, 26, 30, 26)
+        lay.setSpacing(12)
 
+        top = QHBoxLayout()
+        top.setSpacing(8)
         title = QLabel("欢迎使用 wxwatch")
-        title.setStyleSheet("font-size:20px; font-weight:600;")
-        lay.addWidget(title)
-        sub = QLabel("未检测到有效密钥。将从运行中的微信进程提取密钥并解析消息。")
+        title.setStyleSheet("font-size:20px; font-weight:700;")
+        ver = QLabel(f"v{__version__}", objectName="summaryPill")
+        top.addWidget(title)
+        top.addWidget(ver)
+        top.addStretch(1)
+        lay.addLayout(top)
+        sub = QLabel("未检测到有效密钥。将自动从运行中的微信进程提取数据库与图片密钥并解析聊天记录。")
         sub.setProperty("muted", True)
         sub.setWordWrap(True)
         lay.addWidget(sub)
 
         # ① 数据目录
-        lay.addWidget(QLabel("① 微信数据目录"))
+        s1 = QHBoxLayout()
+        s1.setSpacing(8)
+        s1.addWidget(make_step_badge("1"))
+        s1_lab = QLabel("微信数据目录")
+        s1_lab.setStyleSheet("font-weight:600;")
+        s1.addWidget(s1_lab)
+        s1.addStretch(1)
+        lay.addLayout(s1)
         self.dir_label = QLabel("检测中…")
         self.dir_label.setWordWrap(True)
         lay.addWidget(self.dir_label)

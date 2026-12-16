@@ -100,7 +100,16 @@ class Parser:
         self._contacts: dict[str, dict] | None = None
         self._msg_tables: list[tuple[str, str, str]] | None = None
         self._name2id: dict[str, dict[int, str]] = {}  # db_rel -> {rowid: username}
+        self._emoticon_index: dict[str, dict[str, str]] | None = None
         self._dctx = zstd.ZstdDecompressor()
+
+    def emoticon_index(self) -> dict[str, dict[str, str]]:
+        """延迟加载 emoticon.db 中的收藏表情下载地址与商店表情文案。"""
+        if self._emoticon_index is None:
+            from wxwatch.emoji import load_emoticon_index
+
+            self._emoticon_index = load_emoticon_index(self.dec)
+        return self._emoticon_index
 
     # ---------- 联系人 / 会话 ----------
 
@@ -342,14 +351,22 @@ class Parser:
         elif base_type == 49:
             msg.update(self._parse_appmsg(text, sub_type))
             self._attach_file_paths(msg, talker, create_time)
+            if msg.get("type") == "appmsg/emoji":
+                self._enrich_emoji(msg, packed_info)
         elif base_type in (3, 43, 47, 34, 48, 42):
             msg.update(self._parse_media_xml(text, base_type))
             md5_hex = self._media_md5(packed_info)
+            if not md5_hex:
+                attr_md5 = str((msg.get("media_attrs") or {}).get("md5") or "").strip().casefold()
+                if re.fullmatch(r"[0-9a-f]{32}", attr_md5):
+                    md5_hex = attr_md5
             if md5_hex:
                 msg["media_md5"] = md5_hex
                 paths = self._media_paths(base_type, talker, create_time, md5_hex)
                 if paths:
                     msg["media_files"] = paths
+            if base_type == 47:
+                self._enrich_emoji(msg, packed_info)
         else:
             msg["content"] = text
         return msg
@@ -382,6 +399,29 @@ class Parser:
             candidates = [vd / f"{md5_hex}.aud", vd / f"{md5_hex}.silk"]
         return [str(p) for p in candidates if p.exists()]
 
+    def _enrich_emoji(self, msg: dict, packed_info=None) -> None:
+        """补全表情消息的 media_md5、emoticon.db 名称与备用下载地址。"""
+        attrs = msg.setdefault("media_attrs", {})
+        md5_hex = msg.get("media_md5") or self._media_md5(packed_info)
+        if not md5_hex:
+            raw_md5 = str(attrs.get("md5") or "").strip().casefold()
+            if re.fullmatch(r"[0-9a-f]{32}", raw_md5):
+                md5_hex = raw_md5
+        if not md5_hex:
+            return
+        msg["media_md5"] = md5_hex
+        attrs.setdefault("md5", md5_hex)
+        entry = self.emoticon_index().get(md5_hex)
+        if not entry:
+            return
+        for k in ("cdnurl", "encrypturl", "externurl", "thumburl", "aeskey", "productid"):
+            if entry.get(k) and not attrs.get(k):
+                attrs[k] = entry[k]
+        if entry.get("caption") and not msg.get("emoji_caption"):
+            msg["emoji_caption"] = entry["caption"]
+        if entry.get("package_name") and not msg.get("emoji_package"):
+            msg["emoji_package"] = entry["package_name"]
+
     def _parse_media_xml(self, text, base_type) -> dict:
         """解析图片/视频/表情等消息的 XML，提取 CDN 与 md5 属性。"""
         out: dict = {}
@@ -389,6 +429,15 @@ class Parser:
             if text:
                 out["content"] = text
             return out
+        if base_type == 47:
+            from wxwatch.emoji import parse_emoji_xml
+
+            attrs = parse_emoji_xml(text)
+            if attrs:
+                out["media_attrs"] = attrs
+                if attrs.get("desc"):
+                    out["emoji_caption"] = attrs["desc"]
+                return out
         try:
             root = ET.fromstring(_XML_ILLEGAL_RE.sub("", text))
         except ET.ParseError:
@@ -396,8 +445,9 @@ class Parser:
             return out
         node = root if root.tag != "msg" else (root[0] if len(root) else root)
         attrs = {k: v for k, v in node.attrib.items()
-                 if k in ("md5", "aeskey", "cdnurl", "length", "hdlength",
-                          "playlength", "voicelength", "format", "fromusername")}
+                 if k in ("md5", "aeskey", "cdnurl", "encrypturl", "externurl",
+                          "thumburl", "length", "hdlength", "playlength",
+                          "voicelength", "format", "fromusername", "productid")}
         if attrs:
             out["media_attrs"] = attrs
         return out
@@ -451,6 +501,12 @@ class Parser:
         elif sub in (33, 36):  # 小程序
             out["miniapp"] = {"title": title, "appid": app.findtext("appid"),
                               "sourcedisplayname": app.findtext("sourcedisplayname")}
+        elif sub == 2:  # appmsg 表情
+            from wxwatch.emoji import parse_emoji_xml
+
+            attrs = parse_emoji_xml(clean)
+            if attrs:
+                out["media_attrs"] = attrs
         return out
 
     def _attach_file_paths(self, msg, talker, create_time):

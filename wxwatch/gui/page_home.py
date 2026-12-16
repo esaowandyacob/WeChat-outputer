@@ -99,6 +99,7 @@ class HomePage(QWidget):
         lay.setContentsMargins(24, 20, 24, 20)
         lay.setSpacing(16)
 
+        lay.addLayout(self._build_overview_strip())
         lay.addWidget(self._build_setup_card())
         lay.addWidget(self._build_export_card())
         lay.addStretch(1)
@@ -111,25 +112,46 @@ class HomePage(QWidget):
 
     # ---------- 界面构建 ----------
 
+    @staticmethod
+    def _make_stat_card(heading: str, value_label: QLabel) -> QFrame:
+        card = QFrame(objectName="statCard")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(16, 14, 16, 14)
+        cl.setSpacing(6)
+        t = QLabel(heading, objectName="statTitle")
+        value_label.setObjectName("statValue")
+        value_label.setWordWrap(True)
+        cl.addWidget(t)
+        cl.addWidget(value_label)
+        return card
+
+    def _build_overview_strip(self) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(14)
+        self.pid_label = QLabel("检测中…")
+        self.keys_label = QLabel("检测中…")
+        self.imgkey_label = QLabel("检测中…")
+        row.addWidget(self._make_stat_card("微信客户端进程", self.pid_label), 1)
+        row.addWidget(self._make_stat_card("数据库密钥（SQLCipher）", self.keys_label), 1)
+        row.addWidget(self._make_stat_card("V2 图片与表情支持", self.imgkey_label), 1)
+        return row
+
     def _build_setup_card(self) -> QFrame:
         card = QFrame(objectName="card")
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(16, 16, 16, 16)
-        lay.setSpacing(12)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(14)
 
-        title = QLabel("设置 / 密钥")
-        title.setStyleSheet("font-weight:600;")
+        title = QLabel("环境配置与密钥管理")
+        title.setStyleSheet("font-size:15px; font-weight:700;")
         lay.addWidget(title)
 
         form = QFormLayout()
-        form.setSpacing(10)
-
-        # 微信进程
-        self.pid_label = QLabel("检测中…")
-        form.addRow("微信进程", self.pid_label)
+        form.setSpacing(12)
 
         # 数据目录
         row = QHBoxLayout()
+        row.setSpacing(8)
         self.dir_edit = QLineEdit()
         self.dir_edit.setPlaceholderText("db_storage 目录，如 ~/Documents/xwechat_files/wxid_xxx/db_storage")
         btn_dir = make_button("浏览…", "secondary")
@@ -137,20 +159,6 @@ class HomePage(QWidget):
         row.addWidget(self.dir_edit, 1)
         row.addWidget(btn_dir)
         form.addRow("数据目录", row)
-
-        # 密钥状态：数据库密钥 + 图片密钥（V2 图片 .dat 解密用）同行显示
-        self.keys_label = QLabel("检测中…")
-        self.imgkey_label = QLabel("检测中…")
-        key_row = QHBoxLayout()
-        key_row.setContentsMargins(0, 0, 0, 0)
-        key_row.setSpacing(8)
-        sep = QLabel("·")
-        sep.setProperty("muted", True)
-        key_row.addWidget(self.keys_label)
-        key_row.addWidget(sep)
-        key_row.addWidget(self.imgkey_label)
-        key_row.addStretch(1)
-        form.addRow("密钥状态", key_row)
 
         lay.addLayout(form)
 
@@ -196,25 +204,30 @@ class HomePage(QWidget):
     def _build_export_card(self) -> QFrame:
         card = QFrame(objectName="card")
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setContentsMargins(20, 18, 20, 18)
         lay.setSpacing(10)
 
         title = QLabel("批量导出聊天记录")
-        title.setStyleSheet("font-weight:600;")
+        title.setStyleSheet("font-size:15px; font-weight:700;")
         lay.addWidget(title)
 
         desc = QLabel(
-            "支持在「导出记录」页面勾选单个、多个或全选全部可导出会话，"
-            "按起止日期筛选时间范围，并导出为 HTML / JSON / CSV / TXT（可选自动解密图片与媒体）。"
+            "在「导出记录」页面可按关键字或类型筛选并勾选单个、多个或全部可导出会话，"
+            "自定义起止时间范围，导出为 HTML / JSON / CSV / TXT，"
+            "并自动解密 V2 图片与解析微信表情贴纸（支持动图 GIF）。"
         )
         desc.setProperty("muted", True)
         desc.setWordWrap(True)
         lay.addWidget(desc)
 
         row = QHBoxLayout()
-        btn_go = QPushButton("前往导出记录页面")
+        row.setSpacing(10)
+        btn_go = QPushButton("📦 前往导出记录页面")
         btn_go.clicked.connect(lambda: self.main.switch_to_page("导出记录"))
+        btn_chat = make_button("💬 浏览会话气泡", "secondary")
+        btn_chat.clicked.connect(lambda: self.main.switch_to_page("会话"))
         row.addWidget(btn_go)
+        row.addWidget(btn_chat)
         row.addStretch(1)
         lay.addLayout(row)
         return card

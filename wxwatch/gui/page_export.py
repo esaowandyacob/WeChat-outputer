@@ -35,10 +35,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from wxwatch.emoji import emoji_label
 from wxwatch.gui import logbus
 from wxwatch.gui.backend import msg_preview
 from wxwatch.gui.style import ACCENT
-from wxwatch.gui.widgets import make_button
+from wxwatch.gui.widgets import make_button, make_step_badge
 
 _ILLEGAL_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _SYSTEM_TALKERS = frozenset({
@@ -102,26 +103,45 @@ def _format_date_span(first_time: str | None, last_time: str | None) -> str:
     return l or f or "-"
 
 
+def _emoji_media_key(msg: dict) -> str:
+    md5_val = str(msg.get("media_md5") or (msg.get("media_attrs") or {}).get("md5") or "").strip().casefold()
+    return f"emoji:{md5_val}" if md5_val else ""
+
+
 def _export_rows(msgs: list[dict], media_rel_map: dict[str, str] | None = None):
     media_rel_map = media_rel_map or {}
     for m in msgs:
+        mtype = str(m.get("type") or "")
+        is_emoji = mtype in ("emoji", "appmsg/emoji")
         rel_medias: list[str] = []
         for p in m.get("media_files") or []:
             rel_medias.append(media_rel_map.get(p, p))
+        if is_emoji:
+            ekey = _emoji_media_key(m)
+            if ekey and ekey in media_rel_map:
+                rel_medias.append(media_rel_map[ekey])
         finfo = m.get("file") or {}
         fpath = finfo.get("path")
         if fpath and fpath in media_rel_map:
             rel_medias.append(media_rel_map[fpath])
+        content = m.get("content") or m.get("title") or ""
+        if is_emoji and not content:
+            content = emoji_label(m)
+        raw_row = dict(m)
+        if rel_medias:
+            raw_row["exported_media"] = list(rel_medias)
         yield {
             "time": m.get("time") or "",
             "chat": m.get("talker_name") or m.get("talker") or "",
             "sender": m.get("sender_name") or m.get("sender") or "",
-            "type": m.get("type") or "",
-            "content": m.get("content") or m.get("title") or "",
+            "direction": m.get("direction") or "recv",
+            "type": mtype,
+            "is_emoji": is_emoji,
+            "content": content,
             "file": finfo.get("name") or "",
             "media": "; ".join(rel_medias),
             "media_list": rel_medias,
-            "raw": m,
+            "raw": raw_row,
         }
 
 
@@ -160,29 +180,52 @@ def write_export_file(
         parts = [
             "<!doctype html><meta charset='utf-8'>",
             f"<title>{html.escape(title)}</title>",
-            "<style>body{font-family:sans-serif;max-width:860px;margin:24px auto;"
-            "background:#f5f6f7;color:#1f2329}h1{font-size:20px}"
-            ".m{background:#fff;border-radius:10px;padding:10px 14px;margin:8px 0;"
-            "box-shadow:0 1px 2px rgba(0,0,0,.06)}.meta{color:#8a8f99;font-size:12px;"
-            "margin-bottom:4px}.t{color:#07c160;font-size:12px;margin-top:4px}"
-            ".img{max-width:320px;max-height:320px;border-radius:6px;margin-top:6px;display:block}</style>",
-            f"<h1>{html.escape(title)}（{len(msgs)} 条）</h1>",
+            "<style>"
+            "*{box-sizing:border-box}"
+            "body{font-family:'Microsoft YaHei UI','PingFang SC','Segoe UI Emoji','Apple Color Emoji',sans-serif;"
+            "max-width:900px;margin:0 auto;padding:24px 18px 48px;background:#eef1f5;color:#181c24}"
+            ".hdr{position:sticky;top:0;z-index:2;background:rgba(255,255,255,.94);backdrop-filter:blur(8px);"
+            "border:1px solid #e5e8ef;border-radius:14px;padding:14px 20px;margin-bottom:18px;"
+            "display:flex;justify-content:space-between;align-items:center;box-shadow:0 2px 10px rgba(15,23,42,.05)}"
+            ".hdr h1{font-size:18px;margin:0;font-weight:700}.hdr .cnt{color:#6b7280;font-size:13px}"
+            ".row{display:flex;flex-direction:column;margin:10px 0}"
+            ".row.sent{align-items:flex-end}.row.recv{align-items:flex-start}"
+            ".meta{color:#8a93a2;font-size:11px;margin:0 6px 4px}"
+            ".bubble{max-width:74%;border-radius:14px;padding:10px 14px;line-height:1.55;word-break:break-word;"
+            "box-shadow:0 1px 2px rgba(15,23,42,.05)}"
+            ".row.recv .bubble{background:#fff;border:1px solid #e5e8ef;border-top-left-radius:4px}"
+            ".row.sent .bubble{background:#95ec69;border:1px solid #82dc55;border-top-right-radius:4px}"
+            ".bubble.media-only{background:transparent;border:none;box-shadow:none;padding:2px}"
+            ".t{color:#059669;font-size:12px;margin-top:4px}"
+            ".img{max-width:320px;max-height:320px;border-radius:10px;border:1px solid #e5e8ef;display:block;background:#fff}"
+            ".emoji{max-width:140px;max-height:140px;border-radius:10px;display:block;background:rgba(255,255,255,.85);"
+            "border:1px solid #e5e8ef;padding:2px}"
+            "</style>",
+            f"<div class='hdr'><h1>{html.escape(title)}</h1><span class='cnt'>共 {len(msgs):,} 条消息</span></div>",
         ]
         img_exts = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp")
         for r in _export_rows(msgs, media_rel_map):
-            body = html.escape(str(r["content"] or r["file"] or "")).replace("\n", "<br>")
+            cls = "sent" if r["direction"] == "sent" else "recv"
             media_html = ""
+            has_inline_img = False
             for mp in r["media_list"]:
                 low = mp.lower()
                 esc = html.escape(mp)
                 if low.endswith(img_exts) and not Path(mp).is_absolute():
-                    media_html += f"<a href='{esc}' target='_blank'><img class='img' src='{esc}'></a>"
+                    img_cls = "emoji" if r["is_emoji"] else "img"
+                    alt = html.escape(str(r["content"] or "[表情]" if r["is_emoji"] else "[图片]"))
+                    media_html += f"<a href='{esc}' target='_blank'><img class='{img_cls}' src='{esc}' alt='{alt}' loading='lazy'></a>"
+                    has_inline_img = True
                 else:
                     media_html += f"<div class='t'>📎 {esc}</div>"
+            raw_body = str(r["content"] or r["file"] or "")
+            show_text = raw_body and not (r["is_emoji"] and has_inline_img)
+            body_html = f"<div>{html.escape(raw_body).replace(chr(10), '<br>')}</div>" if show_text else ""
+            bubble_cls = "bubble media-only" if (has_inline_img and not show_text) else "bubble"
+            who = html.escape(str(r["sender"] or r["chat"] or ""))
             parts.append(
-                f"<div class='m'><div class='meta'>{html.escape(str(r['time']))} · "
-                f"{html.escape(str(r['sender'] or r['chat'] or ''))} · {html.escape(str(r['type']))}</div>"
-                f"<div>{body}</div>{media_html}</div>"
+                f"<div class='row {cls}'><div class='meta'>{who} · {html.escape(str(r['time']))}</div>"
+                f"<div class='{bubble_cls}'>{body_html}{media_html}</div></div>"
             )
         out_path.write_text("\n".join(parts), encoding="utf-8")
     else:
@@ -192,19 +235,20 @@ def write_export_file(
 def _write_html_index(out_dir: Path, exported: list[tuple[str, str, int]], time_label: str) -> Path:
     parts = [
         "<!doctype html><meta charset='utf-8'><title>微信聊天记录导出索引</title>",
-        "<style>body{font-family:sans-serif;max-width:860px;margin:24px auto;"
-        "background:#f5f6f7;color:#1f2329}h1{font-size:20px}.sub{color:#8a8f99;font-size:13px;margin-bottom:16px}"
-        ".item{background:#fff;border-radius:8px;padding:10px 14px;margin:8px 0;display:flex;"
-        "justify-content:space-between;align-items:center;box-shadow:0 1px 2px rgba(0,0,0,.05)}"
-        "a{color:#07c160;text-decoration:none;font-weight:600}a:hover{text-decoration:underline}"
-        ".cnt{color:#8a8f99;font-size:12px}</style>",
+        "<style>body{font-family:'Microsoft YaHei UI','PingFang SC','Segoe UI Emoji',sans-serif;"
+        "max-width:880px;margin:28px auto;padding:0 18px;background:#eef1f5;color:#181c24}"
+        "h1{font-size:22px;margin:0 0 6px}.sub{color:#6b7280;font-size:13px;margin-bottom:20px}"
+        ".item{background:#fff;border:1px solid #e5e8ef;border-radius:12px;padding:13px 18px;margin:9px 0;"
+        "display:flex;justify-content:space-between;align-items:center;box-shadow:0 1px 3px rgba(15,23,42,.04)}"
+        "a{color:#07c160;text-decoration:none;font-weight:600;font-size:14px}a:hover{text-decoration:underline}"
+        ".cnt{color:#6b7280;background:#f3f5f8;border-radius:10px;padding:2px 10px;font-size:12px}</style>",
         f"<h1>微信聊天记录导出索引（共 {len(exported)} 个会话）</h1>",
         f"<div class='sub'>时间范围：{html.escape(time_label)}</div>",
     ]
     for title, rel_href, count in exported:
         parts.append(
             f"<div class='item'><a href='{html.escape(rel_href)}'>{html.escape(title)}</a>"
-            f"<span class='cnt'>{count} 条消息</span></div>"
+            f"<span class='cnt'>{count:,} 条消息</span></div>"
         )
     idx = out_dir / "index.html"
     idx.write_text("\n".join(parts), encoding="utf-8")
@@ -217,8 +261,9 @@ def _export_media_for_messages(
     rel_prefix: str,
     image_key: bytes | None,
     xor_key: int | None,
+    backend=None,
 ) -> tuple[dict[str, str], int]:
-    """把消息关联的图片/视频/文件导出到 media_dir；.dat 图片尽量自动解密为明文图片。"""
+    """把消息关联的图片/表情/视频/文件导出到 media_dir；.dat 图片自动解密，表情自动解析并缓存。"""
     from wxwatch.imagedat import decode_dat
 
     rel_map: dict[str, str] = {}
@@ -246,6 +291,22 @@ def _export_media_for_messages(
                 shutil.copy2(fp, dst)
                 count += 1
             rel_map[p] = f"{rel_prefix}{dst.name}"
+        if m.get("type") in ("emoji", "appmsg/emoji"):
+            ekey = _emoji_media_key(m)
+            if ekey and ekey not in rel_map and backend is not None and hasattr(backend, "resolve_emoji"):
+                try:
+                    epath = backend.resolve_emoji(m)
+                except Exception:
+                    epath = None
+                if epath:
+                    efp = Path(epath)
+                    if efp.exists():
+                        media_dir.mkdir(parents=True, exist_ok=True)
+                        dst = media_dir / f"emoji_{efp.name}"
+                        if not dst.exists():
+                            shutil.copy2(efp, dst)
+                            count += 1
+                        rel_map[ekey] = f"{rel_prefix}{dst.name}"
         finfo = m.get("file") or {}
         fpath = finfo.get("path")
         if fpath and fpath not in rel_map:
@@ -379,7 +440,7 @@ class _BatchExportWorker(QThread):
                 media_rel_map: dict[str, str] = {}
                 if self.copy_media:
                     media_rel_map, n_media = _export_media_for_messages(
-                        msgs, media_dir, rel_prefix, image_key, xor_key
+                        msgs, media_dir, rel_prefix, image_key, xor_key, backend=self.backend
                     )
                     total_media += n_media
 
@@ -441,10 +502,11 @@ class ExportPage(QWidget):
         cl.setSpacing(10)
 
         header = QHBoxLayout()
-        title = QLabel("① 选择要导出的聊天记录")
-        title.setStyleSheet("font-weight:600; font-size:14px;")
-        self.sel_summary = QLabel("尚未加载会话")
-        self.sel_summary.setProperty("muted", True)
+        header.setSpacing(8)
+        title = QLabel("选择要导出的聊天记录")
+        title.setStyleSheet("font-weight:700; font-size:14px;")
+        self.sel_summary = QLabel("尚未加载会话", objectName="summaryPill")
+        header.addWidget(make_step_badge("1"))
         header.addWidget(title)
         header.addStretch(1)
         header.addWidget(self.sel_summary)
@@ -454,6 +516,7 @@ class ExportPage(QWidget):
         bar = QHBoxLayout()
         bar.setSpacing(8)
         self.filter_edit = QLineEdit(placeholderText="搜索会话名称或微信号…")
+        self.filter_edit.setClearButtonEnabled(True)
         self.filter_edit.textChanged.connect(self._render_table)
         self.type_combo = QComboBox()
         self.type_combo.addItem("全部类型", "all")
@@ -486,6 +549,8 @@ class ExportPage(QWidget):
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["会话", "类型", "消息数", "消息时间范围", "最近消息"])
         self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(38)
+        self.table.setShowGrid(False)
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -510,9 +575,14 @@ class ExportPage(QWidget):
         cl.setContentsMargins(16, 14, 16, 14)
         cl.setSpacing(10)
 
-        title = QLabel("② 时间范围与导出设置")
-        title.setStyleSheet("font-weight:600; font-size:14px;")
-        cl.addWidget(title)
+        opt_hdr = QHBoxLayout()
+        opt_hdr.setSpacing(8)
+        title = QLabel("时间范围与导出设置")
+        title.setStyleSheet("font-weight:700; font-size:14px;")
+        opt_hdr.addWidget(make_step_badge("2"))
+        opt_hdr.addWidget(title)
+        opt_hdr.addStretch(1)
+        cl.addLayout(opt_hdr)
 
         # 时间范围行
         time_row = QHBoxLayout()
@@ -536,9 +606,10 @@ class ExportPage(QWidget):
         time_row.addWidget(QLabel("至"))
         time_row.addWidget(self.end_check)
         time_row.addWidget(self.end_date)
+        time_row.addSpacing(6)
 
         for label, days in (("全部时间", None), ("近 7 天", 7), ("近 30 天", 30), ("近 1 年", 365), ("今年", 0)):
-            btn = make_button(label, "secondary")
+            btn = make_button(label, "chip")
             btn.clicked.connect(lambda _=False, d=days: self.apply_time_preset(d))
             time_row.addWidget(btn)
         time_row.addStretch(1)
@@ -561,7 +632,7 @@ class ExportPage(QWidget):
             self.fmts[rb] = fmt
             fmt_row.addWidget(rb)
         self.fmt_group.buttons()[0].setChecked(True)
-        self.media_check = QCheckBox("同时导出图片/视频/文件（V2 图片自动解密）")
+        self.media_check = QCheckBox("同时导出图片/表情/视频/文件（V2 图片自动解密、表情自动解析）")
         fmt_row.addSpacing(12)
         fmt_row.addWidget(self.media_check)
         fmt_row.addStretch(1)
