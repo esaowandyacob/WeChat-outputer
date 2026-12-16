@@ -145,7 +145,7 @@ class WizardPage(QWidget):
         self._current = args[0]
         if self._current == "extract-image-key":
             self.log.appendPlainText(
-                "[*] 图片密钥（可选）：请在微信里点开 2-3 张图片保持查看…")
+                "[*] 图片密钥（可选）：先从本机 kvcomm 离线推导，未命中再尝试扫描内存…")
         self.log.appendPlainText(f"$ wxwatch {' '.join(args)}")
         exe, argv = cli_invocation(args)
         self._proc = QProcess(self)

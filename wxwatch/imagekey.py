@@ -1,13 +1,10 @@
 """V2 图片 AES 密钥提取。
 
-macOS：密钥可由 kvcomm 目录里的 code 和 wxid 推导，见 derive_image_key_macos，不需要读内存。
-Linux：
+全平台（macOS / Windows / Linux）优先从本机 kvcomm 目录的 *.statistic 文件名中
+提取 code，再结合 wxid 计算 ``md5(code + wxid)[:16]`` 与 ``code & 0xFF`` 并用本地
+V2 图片样本验证，零交互、无需提权、不读进程内存。
 
-原理：微信只在「正在查看图片」时把 V2 密钥加载进内存，用完即释放。
-密钥形态是 16/32 字符的 ASCII 字符串（参考实现同款结论），
-因此用正则扫内存中的 ASCII 字符串并 AES 试解验证即可，无需逐字节暴破。
-
-流程：先在微信里连续点开 2-3 张图片（全屏查看）→ 立即运行本命令。
+仅当离线推导未命中时，Linux / macOS 才回落到进程内存扫描。
 """
 
 from __future__ import annotations
@@ -26,11 +23,13 @@ PROJECT = Path(__file__).resolve().parent.parent
 
 
 def config_path() -> Path:
-    """图片密钥文件。源码运行放在项目目录；macOS 安装包放在用户库，避免写进只读的 .app。"""
-    if getattr(sys, "frozen", False) and sys.platform == "darwin":
-        directory = Path.home() / "Library" / "Application Support" / "WeChatExport"
-        directory.mkdir(parents=True, exist_ok=True)
-        return directory / "config.json"
+    """图片密钥文件。源码运行放在项目目录；macOS 安装包放在用户库，其他冻结包放可执行文件旁。"""
+    if getattr(sys, "frozen", False):
+        if sys.platform == "darwin":
+            directory = Path.home() / "Library" / "Application Support" / "WeChatExport"
+            directory.mkdir(parents=True, exist_ok=True)
+            return directory / "config.json"
+        return Path(sys.executable).resolve().parent / "config.json"
     return PROJECT / "config.json"
 
 
@@ -40,7 +39,7 @@ CONFIG_FILE = config_path()
 def _chown_user(path: Path):
     """sudo 运行时把产物还给真实用户，避免 GUI（普通用户）读不到。"""
     sudo_user = os.environ.get("SUDO_USER")
-    if sudo_user and os.geteuid() == 0:
+    if sudo_user and hasattr(os, "geteuid") and os.geteuid() == 0:
         import pwd
         pw = pwd.getpwnam(sudo_user)
         os.chown(path, pw.pw_uid, pw.pw_gid)
@@ -250,6 +249,11 @@ def watch_and_extract(db_storage: Path, log=print) -> str | None:
         log("[✅] 图片密钥已获取，无需监听，守护退出")
         return existing
 
+    derived = ensure_image_key_offline(db_storage.parent, log=log)
+    if derived:
+        log("[✅] 已从本机 kvcomm 离线推导出图片密钥，无需监听，守护退出")
+        return derived
+
     state = {"key": None, "scanning": False, "last_scan": 0.0,
              "seen": set(cache_dir.glob("*.jpg")), "last_poll": 0.0}
 
@@ -328,10 +332,13 @@ def watch_and_extract(db_storage: Path, log=print) -> str | None:
 
 
 def extract_image_key(db_storage: Path, passes: int = 3, log=print) -> str | None:
-    """扫描微信进程内存提取 V2 图片密钥（ASCII 字符串形式）。
-
-    密钥是 16/32 字符的 ASCII 字符串，只在微信查看图片时加载进堆内存。
-    参考实现同款方法：正则扫字符串 + AES 试解验证。"""
+    """提取 V2 图片密钥：优先从本机 kvcomm 离线推导，未命中再回落到 Linux 进程内存扫描。"""
+    derived = ensure_image_key_offline(db_storage.parent, log=log)
+    if derived:
+        return derived
+    if sys.platform != "linux":
+        log("[✗] 离线推导未命中（未找到匹配的 kvcomm statistic 文件或 V2 图片样本）。")
+        return None
     sample = _pick_v2_sample(db_storage)
     if not sample:
         log("[ERR] 未找到 V2 格式 .dat 样本")
@@ -390,21 +397,37 @@ def _v2_samples(account_root: Path, limit: int = 8) -> list[bytes]:
     return blocks
 
 
-def _kvcomm_codes(account_root: Path) -> list[int]:
-    """kvcomm 目录里 key_<code>_*.statistic 文件名中的 code。"""
-    documents = account_root.parent.parent
-    codes: list[int] = []
-    for folder in documents.glob("app_data/**/kvcomm"):
+_STATISTIC_CODE_PATTERNS = (
+    re.compile(r"^key_(\d+)_.+\.statistic$"),
+    re.compile(r"^key_reportnow_(\d+)_.+\.statistic$"),
+    re.compile(r"^reportnow_(\d+)_.+\.statistic$"),
+    re.compile(r"^(\d+)_.+\.statistic$"),
+)
+
+
+def _kvcomm_codes(account_root: Path, home: Path | None = None) -> list[int]:
+    """从各平台 kvcomm 目录的 *.statistic 文件名中提取候选 code（按优先级去重）。"""
+    from wxwatch.dataroot import kvcomm_directories
+
+    ordered: list[list[int]] = [[] for _ in _STATISTIC_CODE_PATTERNS]
+    for folder in kvcomm_directories(account_root, home=home):
         try:
-            names = [entry.name for entry in folder.iterdir()]
+            names = sorted(entry.name for entry in folder.iterdir())
         except OSError:
             continue
         for name in names:
-            match = re.match(r"key_(\d+)_.+\.statistic$", name)
-            if match:
-                code = int(match.group(1))
-                if code and code not in codes:
-                    codes.append(code)
+            for bucket_index, pattern in enumerate(_STATISTIC_CODE_PATTERNS):
+                match = pattern.match(name)
+                if match:
+                    code = int(match.group(1))
+                    if code and code not in ordered[bucket_index]:
+                        ordered[bucket_index].append(code)
+                    break
+    codes: list[int] = []
+    for bucket in ordered:
+        for code in bucket:
+            if code not in codes:
+                codes.append(code)
     return codes
 
 
@@ -419,8 +442,9 @@ def _wxid_candidates(account_root: Path) -> list[str]:
     return candidates
 
 
-def derive_image_key_macos(account_root: Path) -> tuple[str, int] | None:
-    """微信 4.x macOS：aes_key = md5(code + wxid) 的前 16 个十六进制字符，xor_key = code & 0xFF。
+def derive_image_key_offline(account_root: Path, home: Path | None = None) -> tuple[str, int] | None:
+    """微信 4.x 通用离线推导（macOS / Windows / Linux）：
+    aes_key = md5(code + wxid) 的前 16 个十六进制字符，xor_key = code & 0xFF。
 
     推导结果必须能解开本地 V2 图片的第一块才返回，避免把错误密钥写进配置。
     """
@@ -431,7 +455,7 @@ def derive_image_key_macos(account_root: Path) -> tuple[str, int] | None:
     blocks = _v2_samples(account_root)
     if not blocks:
         return None
-    for code in _kvcomm_codes(account_root):
+    for code in _kvcomm_codes(account_root, home=home):
         for wxid in _wxid_candidates(account_root):
             key = hashlib.md5(f"{code}{wxid}".encode("utf-8")).hexdigest()[:16]
             cipher = AES.new(key.encode("ascii"), AES.MODE_ECB)
@@ -445,14 +469,28 @@ def derive_image_key_macos(account_root: Path) -> tuple[str, int] | None:
     return None
 
 
-def ensure_image_key_macos(account_root: Path, log=lambda *_args: None) -> str | None:
-    """推导并保存 macOS 图片密钥。成功返回密钥字符串。"""
-    derived = derive_image_key_macos(account_root)
+def derive_image_key_macos(account_root: Path, home: Path | None = None) -> tuple[str, int] | None:
+    """兼容旧名称：转调全平台通用的 derive_image_key_offline。"""
+    return derive_image_key_offline(account_root, home=home)
+
+
+def ensure_image_key_offline(
+    account_root: Path,
+    log=lambda *_args: None,
+    home: Path | None = None,
+) -> str | None:
+    """离线推导并保存图片密钥（macOS / Windows / Linux 通用）。成功返回密钥字符串。"""
+    derived = derive_image_key_offline(account_root, home=home)
     if derived is None:
         return None
     key, xor_key = derived
     _save_image_key(key, log=log, xor_key=xor_key)
     return key
+
+
+def ensure_image_key_macos(account_root: Path, log=lambda *_args: None) -> str | None:
+    """兼容旧名称：转调全平台通用的 ensure_image_key_offline。"""
+    return ensure_image_key_offline(account_root, log=log)
 
 
 def _v2_ciphertext(sample: Path) -> bytes:

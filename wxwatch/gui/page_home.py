@@ -267,14 +267,15 @@ class HomePage(QWidget):
         lay.addWidget(self.log)
 
         if sys.platform == "win32":
-            tip_text = ("提示：提取密钥需要读取微信进程内存（ReadProcessMemory），"
+            tip_text = ("提示：提取数据库密钥需要读取微信进程内存（ReadProcessMemory），"
                         "Windows 下必须右键「以管理员身份运行」本程序后再点击提取。"
-                        "微信重启后密钥会变化，需要重新提取。")
+                        "微信重启后密钥会变化，需要重新提取。"
+                        "\n图片密钥（V2）支持从本机 kvcomm 配置离线自动推导，无需手动打开图片。")
         else:
             tip_text = ("提示：当前以 root 运行，提取密钥/自动抓取均无需密码。"
                         "微信重启后密钥会变化，需要重新提取。"
-                        "\n图片密钥（V2）为自动抓取：后台守护监听微信的解码缓存，"
-                        "你在微信里正常看图（尤其是没看过的新图）时自动捕获，无需任何额外操作。")
+                        "\n图片密钥（V2）优先从本机 kvcomm 配置离线自动推导；"
+                        "未命中时再由后台守护监听解码缓存自动捕获。")
         tip = QLabel(tip_text)
         tip.setProperty("muted", True)
         tip.setWordWrap(True)
@@ -459,18 +460,30 @@ class HomePage(QWidget):
             self.imgkey_label.setStyleSheet("color:#E6A23C;")
 
     def extract_image_key(self):
-        if sys.platform == "win32":
-            QMessageBox.information(self, "提示", "图片密钥提取目前仅支持 Linux")
-            return
         if self.main.backend and self.main.backend.image_key():
             QMessageBox.information(self, "提示", "图片密钥已获取，无需再次抓取")
+            return
+        ds = self.dir_edit.text().strip()
+        target = Path(ds) if ds else detect_db_storage()
+        if target is not None:
+            from wxwatch.imagekey import ensure_image_key_offline
+            if ensure_image_key_offline(target.parent, log=self._log):
+                self.check_image_key()
+                self.main.reload_backend()
+                return
+        if sys.platform == "win32":
+            QMessageBox.information(
+                self,
+                "提示",
+                "未能从本机 kvcomm 目录离线推导出图片密钥（请确认账号目录下已有 V2 图片 .dat 与 kvcomm 统计文件）。",
+            )
             return
         if self.main.imgkey_watch_running():
             QMessageBox.information(self, "提示", "自动抓取已在后台监听中，正常使用微信看图即可")
             return
         if self.main.start_imgkey_watch():
             self.check_image_key()
-            self._log("[*] 已启动图片密钥自动抓取守护（监听解码缓存，零操作）")
+            self._log("[*] 离线推导未命中，已启动图片密钥自动抓取守护（监听解码缓存，零操作）")
         else:
             self._log("[!] 守护启动失败（本功能仅 Linux 可用）")
 

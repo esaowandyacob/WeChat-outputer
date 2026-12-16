@@ -97,12 +97,14 @@ class MainWindow(QMainWindow):
     # ---------- 图片密钥自动抓取守护 ----------
 
     def _maybe_autostart_imgkey_watch(self):
-        """Linux + 尚无图片密钥 → 静默启动自动抓取守护（GUI 入口已保证 root，免密码）。
-        微信首次解码新图时自动捕获，抓到后守护自动退出。"""
+        """尚无图片密钥时先尝试从本机 kvcomm 离线推导（Linux / Windows 通用）；
+        Linux 下若离线推导未命中，再静默启动自动抓取守护。"""
         import sys
-        if sys.platform != "linux" or not self._backend:
+        if not self._backend:
             return
         if self._backend.image_key():
+            return
+        if sys.platform != "linux":
             return
         from PySide6.QtCore import QProcess
         from wxwatch.gui.backend import cli_invocation

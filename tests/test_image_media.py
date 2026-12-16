@@ -287,3 +287,46 @@ def test_parallel_media_jobs_keep_conversation_context(tmp_path):
         first, second = list(pool.map(one, (1, 2)))
     assert first == [JPEG + b"\x01"] * 4
     assert second == [JPEG + b"\x02"] * 4
+
+
+def test_derive_image_key_offline_windows_and_linux_and_reportnow(tmp_path: Path) -> None:
+    from wxwatch.imagekey import derive_image_key_offline
+
+    # 1. Windows：%APPDATA%/Tencent/xwechat/net_1/kvcomm/key_<code>_*.statistic
+    win_home = tmp_path / "win_home"
+    win_code = 902119850
+    win_kv = win_home / "AppData" / "Roaming" / "Tencent" / "xwechat" / "net_1" / "kvcomm"
+    win_kv.mkdir(parents=True)
+    (win_kv / f"key_{win_code}_4066647381_1_1797400961_input.statistic").write_bytes(b"")
+    win_account = win_home / "Documents" / "xwechat_files" / "wxid_winuser_ab12"
+    win_key = hashlib.md5(f"{win_code}wxid_winuser".encode()).hexdigest()[:16]
+    win_img = win_account / "msg" / "attach" / "talker" / "2026-12" / "Img" / "a.dat"
+    win_img.parent.mkdir(parents=True)
+    win_img.write_bytes(encode_v2(JPEG, win_key.encode(), win_code & 0xFF))
+    assert derive_image_key_offline(win_account, home=win_home) == (win_key, win_code & 0xFF)
+
+    # 2. Linux：~/.xwechat/net/kvcomm/key_reportnow_<code>_*.statistic
+    lin_home = tmp_path / "lin_home"
+    lin_code = 778899001
+    lin_kv = lin_home / ".xwechat" / "net" / "kvcomm"
+    lin_kv.mkdir(parents=True)
+    (lin_kv / f"key_reportnow_{lin_code}_4066647381_1_1797400961_input.statistic").write_bytes(b"")
+    lin_account = lin_home / "Documents" / "xwechat_files" / "wxid_linuser_cd34"
+    lin_key = hashlib.md5(f"{lin_code}wxid_linuser".encode()).hexdigest()[:16]
+    lin_img = lin_account / "msg" / "attach" / "talker" / "2026-12" / "Img" / "b.dat"
+    lin_img.parent.mkdir(parents=True)
+    lin_img.write_bytes(encode_v2(JPEG, lin_key.encode(), lin_code & 0xFF))
+    assert derive_image_key_offline(lin_account, home=lin_home) == (lin_key, lin_code & 0xFF)
+
+    # 3. 仅有 reportnow_<code>_*.statistic（无 key_ 前缀）也能正确提取
+    rn_home = tmp_path / "rn_home"
+    rn_code = 556677889
+    rn_kv = rn_home / "Documents" / "app_data" / "ilink" / "kvcomm"
+    rn_kv.mkdir(parents=True)
+    (rn_kv / f"reportnow_{rn_code}_4066647381_1_1797400961_ready.statistic").write_bytes(b"")
+    rn_account = rn_home / "Documents" / "xwechat_files" / "wxid_rnuser_ef56"
+    rn_key = hashlib.md5(f"{rn_code}wxid_rnuser".encode()).hexdigest()[:16]
+    rn_img = rn_account / "msg" / "attach" / "talker" / "2026-12" / "Img" / "c.dat"
+    rn_img.parent.mkdir(parents=True)
+    rn_img.write_bytes(encode_v2(JPEG, rn_key.encode(), rn_code & 0xFF))
+    assert derive_image_key_offline(rn_account, home=rn_home) == (rn_key, rn_code & 0xFF)

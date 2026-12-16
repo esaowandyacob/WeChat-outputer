@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import base64
+import calendar
 import contextlib
 import datetime as _dt
 import hashlib
@@ -1688,6 +1689,95 @@ def parse_recent_days(value: object) -> int | None:
     return days
 
 
+_TIME_BOUND_RE = re.compile(
+    r"^(\d{4})[-/.](\d{1,2})(?:[-/.](\d{1,2}))?(?:[ T]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?$"
+)
+
+
+# 解析单个时间边界；支持 YYYY-MM、YYYY-MM-DD、YYYY-MM-DD HH:MM[:SS]（兼容 / 和 . 分隔）。
+# 若输入了日历上不存在的日期（如 2026-02-30、2026-04-31），自动收窄跳过不存在的日期。
+def _parse_time_bound(
+    value: object,
+    *,
+    is_end: bool = False,
+) -> tuple[float | None, tuple[int, int, int, int, int, int] | None]:
+    if value is None:
+        return None, None
+    if isinstance(value, _dt.datetime):
+        dt_val = value
+        return dt_val.timestamp(), (dt_val.year, dt_val.month, dt_val.day, dt_val.hour, dt_val.minute, dt_val.second)
+    if isinstance(value, _dt.date):
+        dt_val = _dt.datetime(
+            value.year,
+            value.month,
+            value.day,
+            23 if is_end else 0,
+            59 if is_end else 0,
+            59 if is_end else 0,
+            999999 if is_end else 0,
+        )
+        return dt_val.timestamp(), (value.year, value.month, value.day, dt_val.hour, dt_val.minute, dt_val.second)
+    text = str(value).strip()
+    if not text:
+        return None, None
+    match = _TIME_BOUND_RE.fullmatch(text)
+    if not match:
+        raise ReaderError("时间格式无效，请使用 YYYY-MM-DD（如 2026-01-01），留空表示不限制")
+    year = int(match.group(1))
+    month = int(match.group(2))
+    day_text = match.group(3)
+    hour_text = match.group(4)
+    minute_text = match.group(5)
+    second_text = match.group(6)
+    if not (1 <= year <= 9999 and 1 <= month <= 12):
+        raise ReaderError("时间格式无效，年份或月份超出范围")
+    last_day = calendar.monthrange(year, month)[1]
+    if day_text is None:
+        if hour_text is not None:
+            raise ReaderError("时间格式无效，指定时分秒时必须同时包含日期")
+        day = last_day if is_end else 1
+        raw_day = day
+    else:
+        raw_day = int(day_text)
+        if not (1 <= raw_day <= 31):
+            raise ReaderError("时间格式无效，日期必须在 1 到 31 之间")
+        day = raw_day
+    if hour_text is None:
+        hour = 23 if is_end else 0
+        minute = 59 if is_end else 0
+        second = 59 if is_end else 0
+        microsecond = 999999 if is_end else 0
+    else:
+        hour = int(hour_text)
+        minute = int(minute_text)
+        second = int(second_text) if second_text is not None else (59 if is_end else 0)
+        if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
+            raise ReaderError("时间格式无效，时分秒超出范围")
+        microsecond = 999999 if is_end else 0
+    raw_tuple = (year, month, raw_day, hour, minute, second)
+    if day > last_day:
+        # 不存在的日期（如 2 月 30 日、4 月 31 日）：
+        # 开始边界顺延至下月 1 日 00:00:00，结束边界收窄至当月最后一天 23:59:59，自动跳过不存在的日期。
+        if is_end:
+            dt_val = _dt.datetime(year, month, last_day, 23, 59, 59, 999999)
+        else:
+            next_month = _dt.date(year, month, last_day) + _dt.timedelta(days=1)
+            dt_val = _dt.datetime(next_month.year, next_month.month, next_month.day, 0, 0, 0, 0)
+    else:
+        dt_val = _dt.datetime(year, month, day, hour, minute, second, microsecond)
+    return dt_val.timestamp(), raw_tuple
+
+
+# 解析起止时间段；两端均留空返回 (None, None) 表示全部。
+# 开始时间晚于结束时间时报错；若因不存在的日期导致区间为空则保留空区间供后续自动跳过。
+def parse_time_range(start: object = None, end: object = None) -> tuple[float | None, float | None]:
+    start_ts, start_raw = _parse_time_bound(start, is_end=False)
+    end_ts, end_raw = _parse_time_bound(end, is_end=True)
+    if start_raw is not None and end_raw is not None and start_raw > end_raw:
+        raise ReaderError("开始时间不能晚于结束时间")
+    return start_ts, end_ts
+
+
 # 在一组候选 key 中打开并验证一个数据库，失败时关闭当前后端。
 def open_with_candidate_keys(
     path: Path,
@@ -1966,9 +2056,9 @@ def _decode_wechat_dat(path: Path) -> bytes | None:
         decoded = decode_dat(path, image_key, xor_key)
     except Exception:
         decoded = None
-    if decoded is not None or sys.platform != "darwin":
+    if decoded is not None:
         return decoded
-    # macOS 的图片密钥可以从本机微信配置推导。密钥缺失或换了账号时推导一次并写回 config.json。
+    # 微信 4.x（macOS / Windows / Linux）的图片密钥均可从本机 kvcomm 配置离线推导。
     account_root = _account_root_of(path)
     if account_root is None:
         return None
@@ -1977,9 +2067,9 @@ def _decode_wechat_dat(path: Path) -> bytes | None:
         if str(account_root) not in _IMAGE_KEY_DERIVED:
             _IMAGE_KEY_DERIVED.add(str(account_root))
             try:
-                from wxwatch.imagekey import ensure_image_key_macos
+                from wxwatch.imagekey import ensure_image_key_offline
 
-                ensure_image_key_macos(account_root)
+                ensure_image_key_offline(account_root)
             except Exception:
                 return None
     retry_key, retry_xor = load_image_keys(config_path)
@@ -2530,6 +2620,7 @@ class WeChatReader:
         if paths is None:
             candidates = [
                 *catalog.message_paths,
+                *catalog.media_paths,
                 *catalog.contact_paths,
                 *catalog.session_paths,
                 *catalog.resource_paths,
@@ -2814,11 +2905,14 @@ class WeChatReader:
         keys: Iterable[str | KeyRecord] | None = None,
         *,
         recent_days: int | str | None = None,
+        start_time: object = None,
+        end_time: object = None,
         media_mode: str = "thread",
         media_workers: int | None = None,
     ) -> dict[str, Any]:
         normalized_keys = normalize_reader_keys(keys, self.key_path)
         days = parse_recent_days(recent_days)
+        start_ts, end_ts = parse_time_range(start_time, end_time)
         catalog = self.catalog()
         if not catalog.message_paths:
             raise ReaderError("未找到 message_N.db")
@@ -2901,7 +2995,13 @@ class WeChatReader:
                 messages: list[MessageRecord] = []
                 media_jobs: list[tuple[MessageRecord, Mapping[str, Any]]] = []
                 cutoff = _dt.datetime.now().timestamp() - days * 86400 if days is not None else None
-                for _source, table, database in selected_tables:
+                if cutoff is not None:
+                    start_ts = cutoff if start_ts is None else max(start_ts, cutoff)
+                has_time_range = start_time is not None and str(start_time).strip() != "" or (
+                    end_time is not None and str(end_time).strip() != ""
+                )
+                empty_window = start_ts is not None and end_ts is not None and start_ts > end_ts
+                for _source, table, database in ([] if empty_window else selected_tables):
                     try:
                         rows = fetch_message_rows(database, table)
                     except DatabaseQueryError:
@@ -2932,7 +3032,14 @@ class WeChatReader:
                             sender_resource=sender_map,
                             self_wxid=self_wxid,
                         )
-                        if cutoff is not None and message.raw_timestamp and message.raw_timestamp < cutoff:
+                        if has_time_range:
+                            if not message.raw_timestamp:
+                                continue
+                            if start_ts is not None and message.raw_timestamp < start_ts:
+                                continue
+                            if end_ts is not None and message.raw_timestamp > end_ts:
+                                continue
+                        elif start_ts is not None and message.raw_timestamp and message.raw_timestamp < start_ts:
                             continue
                         media_jobs.append((message, row))
                         messages.append(message)
@@ -4043,6 +4150,7 @@ __all__ = [
     "parse_message_row",
     "parse_message_xml",
     "parse_recent_days",
+    "parse_time_range",
     "preferred_display_name",
     "render_message_html",
     "row_dict",

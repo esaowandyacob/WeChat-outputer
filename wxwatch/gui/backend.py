@@ -85,16 +85,24 @@ class Backend:
 
     # ---------- 媒体解码 ----------
 
+    def image_keys(self) -> tuple[bytes | None, int | None]:
+        if getattr(self, "_img_keys", None) is None:
+            from wxwatch.imagedat import load_image_keys
+
+            key, xor_key = load_image_keys(CONFIG_FILE)
+            if key is None:
+                try:
+                    from wxwatch.imagekey import ensure_image_key_offline
+
+                    if ensure_image_key_offline(self.db_storage.parent):
+                        key, xor_key = load_image_keys(CONFIG_FILE)
+                except Exception:
+                    pass
+            self._img_keys = (key, xor_key)
+        return self._img_keys
+
     def image_key(self) -> bytes | None:
-        if getattr(self, "_img_key", None) is None:
-            self._img_key = b""
-            try:
-                from wxwatch.imagedat import parse_image_key
-                cfg = json.loads(CONFIG_FILE.read_text())
-                self._img_key = parse_image_key(cfg.get("image_key")) or b""
-            except Exception:
-                pass
-        return self._img_key or None
+        return self.image_keys()[0]
 
     def media_preview(self, path: str) -> str | None:
         """把 .dat 图片解密并转成缩略缓存 jpg，返回缓存路径（可直接显示）。"""
@@ -105,7 +113,8 @@ class Backend:
         cache = THUMB_CACHE / (p.stem + ".img")
         if cache.exists():
             return str(cache)
-        raw = decode_dat(p, self.image_key())
+        key, xor_key = self.image_keys()
+        raw = decode_dat(p, key, xor_key)
         if raw is None:
             return None
         cache.write_bytes(raw)

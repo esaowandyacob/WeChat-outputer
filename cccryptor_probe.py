@@ -1,7 +1,8 @@
 """macOS 微信进程密钥采集与本地密钥文件管理。
 
-本模块检测微信状态、用 DTrace 监听 ``CCCryptorCreate`` 采集候选密钥，
-以及把已经验证过的密钥保存到本机。Linux / Windows 的内存密钥提取在
+本模块检测微信状态、优先用 Mach VM 主动扫描进程内存提取已打开数据库的密钥，
+若仍有未覆盖的目标库则自动回落 DTrace 监听 ``CCCryptorCreate`` 差量补采，
+并把验证通过的密钥保存到本机。Linux / Windows 的内存密钥提取在
 ``wxwatch.keyscan`` / ``wxwatch.keyscan_win``，入口是 ``main.py``。
 数据库读取和导出位于 ``read_wechat_conversation.py``。
 """
@@ -28,7 +29,9 @@ WECHAT_EXECUTABLE = Path("/Applications/WeChat.app/Contents/MacOS/WeChat")
 WECHAT_INFO_PLIST = Path("/Applications/WeChat.app/Contents/Info.plist")
 PROBE_SPEC = "pid$target:*:CCCryptorCreate:entry"
 KEY_LINE_RE = re.compile(r"^WXKEY\s+([0-9a-fA-F]{64})\s*$")
+MEM_KEY_LINE_RE = re.compile(r"^WXMEM\s+([0-9a-fA-F]{64})\s*$")
 HEX_KEY_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+MEMORY_SCAN_TIMEOUT = 120.0
 
 # DTrace 的 printf 格式必须是固定字面量，不能在 DTrace 脚本中动态拼接。
 DTRACE_FORMAT = (
@@ -178,7 +181,7 @@ PROBE_CHECK_TIMEOUT = 120.0
 # 图形密码框脚本。密码只从对话框交给 sudo，不写入这个文件。
 ASKPASS_SCRIPT = """#!/bin/sh
 /usr/bin/osascript <<'EOF'
-set dialogResult to display dialog "采集微信密钥需要管理员密码来运行 DTrace。" default answer "" with hidden answer with title "微信聊天记录导出" buttons {"取消", "确定"} default button "确定"
+set dialogResult to display dialog "采集微信密钥需要管理员密码来读取微信进程内存或运行 DTrace。" default answer "" with hidden answer with title "微信聊天记录导出" buttons {"取消", "确定"} default button "确定"
 text returned of dialogResult
 EOF
 """
@@ -550,7 +553,203 @@ def _stop_process(process: subprocess.Popen[bytes]) -> None:
             pass
 
 
-# macOS 用 DTrace 采集密钥。Linux / Windows 走 main.py。
+# 返回 macOS 主动内存扫描器源码路径，兼容源码运行与 PyInstaller 打包。
+def _db_key_scanner_source() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(getattr(sys, "_MEIPASS")) / "wxwatch" / "scan_dbkey_mac.c"
+    return Path(__file__).resolve().parent / "wxwatch" / "scan_dbkey_mac.c"
+
+
+# 编译并缓存 macOS 主动内存扫描器（依赖系统 clang）。
+def build_db_key_scanner(
+    source: Path | None = None,
+    binary: Path | None = None,
+) -> Path:
+    src = source if source is not None else _db_key_scanner_source()
+    if not src.is_file():
+        raise CaptureError(f"未找到内存扫描器源码：{src}")
+    out = binary if binary is not None else Path(tempfile.gettempdir()) / "scan_dbkey_mac"
+    if out.exists() and out.stat().st_mtime >= src.stat().st_mtime:
+        return out
+    completed = subprocess.run(
+        ["clang", "-O2", "-o", str(out), str(src)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        detail = redact_output((completed.stderr or completed.stdout or "").strip())
+        raise CaptureError(detail or "无法编译 macOS 内存扫描器")
+    return out
+
+
+# 规范化目标数据库路径列表（去重且仅保留存在的本地文件）。
+def _normalize_target_databases(target_databases: Iterable[Path | str] | None) -> tuple[Path, ...]:
+    if target_databases is None:
+        return ()
+    resolved_list: list[Path] = []
+    seen: set[Path] = set()
+    for item in target_databases:
+        path = Path(item).expanduser()
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        if resolved in seen or not resolved.is_file():
+            continue
+        seen.add(resolved)
+        resolved_list.append(resolved)
+    return tuple(resolved_list)
+
+
+# 从已保存的密钥记录中读取已经验证通过的数据库文件名集合。
+def _already_covered_databases(key_path: Path | str) -> set[str]:
+    try:
+        records = load_key_records(key_path)
+    except KeyStoreError:
+        return set()
+    covered: set[str] = set()
+    for record in records:
+        covered.update(record.validated_databases)
+    return covered
+
+
+# 主动扫描 macOS 微信进程内存，提取当前已驻留的数据库密钥（无需用户点开对话框）。
+def scan_memory_keys_macos(
+    pid: int,
+    validator: Callable[[str], Iterable[str]],
+    *,
+    target_databases: Iterable[Path | str] | None = None,
+    key_path: Path | str = DEFAULT_KEY_PATH,
+    on_candidate: Callable[[str], object] | None = None,
+    on_status: Callable[[str], object] | None = None,
+    timeout: float = MEMORY_SCAN_TIMEOUT,
+) -> CaptureResult:
+    started = time.monotonic()
+    credential_error = ensure_sudo_credentials()
+    if credential_error:
+        return CaptureResult((), (), 0.0, None, credential_error)
+    try:
+        scanner = build_db_key_scanner()
+    except (OSError, CaptureError) as exc:
+        return CaptureResult((), (), time.monotonic() - started, None, redact_output(str(exc)))
+    targets = _normalize_target_databases(target_databases)
+    command = ["sudo", "-n", str(scanner), str(int(pid)), *(str(item) for item in targets)]
+    _notify(on_status, "正在自动扫描微信进程内存，无需手动操作微信…")
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return CaptureResult((), (), time.monotonic() - started, None, "内存扫描超时")
+    except OSError as exc:
+        return CaptureResult((), (), time.monotonic() - started, None, redact_output(str(exc)))
+
+    stdout = completed.stdout.decode(errors="replace") if isinstance(completed.stdout, bytes) else str(completed.stdout or "")
+    stderr = completed.stderr.decode(errors="replace") if isinstance(completed.stderr, bytes) else str(completed.stderr or "")
+    candidates: list[str] = []
+    seen: set[str] = set()
+    validated_records: list[KeyRecord] = []
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        match = MEM_KEY_LINE_RE.fullmatch(line)
+        if not match:
+            continue
+        candidate = match.group(1).lower()
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        candidates.append(candidate)
+        masked = mask_key(candidate)
+        _notify(on_candidate, masked)
+        try:
+            validated_names = validator(candidate)
+            if isinstance(validated_names, (str, os.PathLike)):
+                validated_names = (validated_names,)
+            database_names = tuple(sorted({Path(str(item)).name for item in validated_names if str(item).strip()}))
+        except Exception:
+            database_names = tuple()
+        if not database_names:
+            _notify(on_status, f"内存候选 {masked} 未通过数据库验证")
+            continue
+        record = save_validated_key(candidate, database_names, key_path)
+        validated_records.append(record)
+        _notify(on_status, f"内存扫描命中 {masked}（{len(database_names)} 个库）")
+
+    elapsed = time.monotonic() - started
+    detail = redact_output(stderr.strip())
+    # 退出码 0=找到候选，3=正常扫完但未命中；其余视为错误（如 task_for_pid 失败）。
+    error = None
+    if completed.returncode not in (0, 3):
+        error = detail or f"内存扫描器退出码 {completed.returncode}"
+    return CaptureResult(tuple(candidates), tuple(validated_records), elapsed, completed.returncode, error)
+
+
+# 合并多次采集（如内存扫描 + DTrace 兜底）的结果，保留按 key 去重后的记录。
+def _merge_capture_results(
+    first: CaptureResult,
+    second: CaptureResult,
+    *,
+    elapsed: float,
+    error: str | None,
+    report: str,
+) -> CaptureResult:
+    candidates: list[str] = []
+    seen_candidates: set[str] = set()
+    for item in (*first.captured_keys, *second.captured_keys):
+        if item not in seen_candidates:
+            seen_candidates.add(item)
+            candidates.append(item)
+    records_by_hex: dict[str, KeyRecord] = {}
+    for record in (*first.validated_keys, *second.validated_keys):
+        existing = records_by_hex.get(record.hex)
+        if existing is None:
+            records_by_hex[record.hex] = record
+        else:
+            merged_dbs = tuple(sorted(set(existing.validated_databases) | set(record.validated_databases)))
+            records_by_hex[record.hex] = KeyRecord(record.hex, existing.captured_at, merged_dbs)
+    return CaptureResult(
+        tuple(candidates),
+        tuple(records_by_hex.values()),
+        elapsed,
+        second.returncode if second.returncode is not None else first.returncode,
+        error,
+        report,
+    )
+
+
+# 生成面向用户的采集结果说明，不泄露完整密钥。
+def _build_capture_report(
+    *,
+    memory_count: int,
+    dtrace_count: int,
+    target_names: set[str],
+    covered_names: set[str],
+    memory_error: str | None,
+) -> str:
+    lines: list[str] = []
+    if memory_count:
+        lines.append(f"自动内存扫描验证通过 {memory_count} 把密钥。")
+    elif memory_error:
+        lines.append(f"自动内存扫描未完成（{memory_error}），已回落 DTrace 监听。")
+    if dtrace_count:
+        lines.append(f"DTrace 补充验证通过 {dtrace_count} 把密钥。")
+    if target_names:
+        matched = len(target_names & covered_names)
+        missing = sorted(target_names - covered_names)
+        lines.append(f"目标数据库覆盖：{matched}/{len(target_names)}。")
+        if missing:
+            preview = "、".join(missing[:6])
+            suffix = " 等" if len(missing) > 6 else ""
+            lines.append(f"尚未覆盖：{preview}{suffix}。")
+    return "\n".join(lines)
+
+
+# macOS 优先主动扫描微信进程内存，若有缺口库再自动回落 DTrace 差量补采；Linux / Windows 走 main.py。
 def capture_keys(
     pid: int,
     validator: Callable[[str], Iterable[str]],
@@ -561,19 +760,114 @@ def capture_keys(
     on_candidate: Callable[[str], object] | None = None,
     on_status: Callable[[str], object] | None = None,
     stop_event: object | None = None,
+    target_databases: Iterable[Path | str] | None = None,
+    use_memory_scan: bool = True,
+    fallback_dtrace: bool = True,
 ) -> CaptureResult:
-    if sys.platform == "darwin":
-        return _capture_keys_dtrace(
+    if sys.platform != "darwin":
+        return CaptureResult((), (), 0.0, None, "当前系统不支持自动采集密钥")
+    started = time.monotonic()
+    targets = _normalize_target_databases(target_databases)
+    target_names = {item.name for item in targets}
+    covered_names = _already_covered_databases(key_path)
+
+    memory_result = CaptureResult((), (), 0.0, None)
+    if use_memory_scan:
+        # 只把尚未覆盖的目标库传给内存扫描器，加快命中并跳过已有密钥的库。
+        pending_targets = tuple(item for item in targets if item.name not in covered_names) if targets else ()
+        scan_targets = pending_targets if pending_targets else targets
+        memory_result = scan_memory_keys_macos(
             pid,
             validator,
-            duration=duration,
+            target_databases=scan_targets,
             key_path=key_path,
-            on_tick=on_tick,
             on_candidate=on_candidate,
             on_status=on_status,
-            stop_event=stop_event,
         )
-    return CaptureResult((), (), 0.0, None, "当前系统不支持自动采集密钥")
+        for record in memory_result.validated_keys:
+            covered_names.update(record.validated_databases)
+        if target_names:
+            all_covered = target_names.issubset(covered_names)
+        else:
+            all_covered = bool(memory_result.validated_keys)
+        if all_covered:
+            _notify(on_tick, 0)
+            report = _build_capture_report(
+                memory_count=len(memory_result.validated_keys),
+                dtrace_count=0,
+                target_names=target_names,
+                covered_names=covered_names,
+                memory_error=None,
+            )
+            _notify(on_status, "自动内存扫描已覆盖全部目标数据库，无需手动操作微信")
+            return CaptureResult(
+                memory_result.captured_keys,
+                memory_result.validated_keys,
+                time.monotonic() - started,
+                memory_result.returncode,
+                None,
+                report,
+            )
+        if not fallback_dtrace:
+            _notify(on_tick, 0)
+            report = _build_capture_report(
+                memory_count=len(memory_result.validated_keys),
+                dtrace_count=0,
+                target_names=target_names,
+                covered_names=covered_names,
+                memory_error=memory_result.error,
+            )
+            return CaptureResult(
+                memory_result.captured_keys,
+                memory_result.validated_keys,
+                time.monotonic() - started,
+                memory_result.returncode,
+                memory_result.error if not memory_result.validated_keys else None,
+                report,
+            )
+        if target_names:
+            missing_count = len(target_names - covered_names)
+            _notify(
+                on_status,
+                f"内存扫描已覆盖 {len(target_names & covered_names)}/{len(target_names)} 个库，"
+                f"剩余 {missing_count} 个库将由 DTrace 监听补采（集齐自动结束）…",
+            )
+        else:
+            _notify(on_status, "内存扫描未命中，自动切换 DTrace 监听…")
+
+    dtrace_result = _capture_keys_dtrace(
+        pid,
+        validator,
+        duration=duration,
+        key_path=key_path,
+        on_tick=on_tick,
+        on_candidate=on_candidate,
+        on_status=on_status,
+        stop_event=stop_event,
+        required_databases=target_names if target_names else None,
+        initial_covered=covered_names,
+    )
+    for record in dtrace_result.validated_keys:
+        covered_names.update(record.validated_databases)
+    report = _build_capture_report(
+        memory_count=len(memory_result.validated_keys),
+        dtrace_count=len(dtrace_result.validated_keys),
+        target_names=target_names,
+        covered_names=covered_names,
+        memory_error=memory_result.error,
+    )
+    final_error = dtrace_result.error
+    if final_error and memory_result.validated_keys:
+        # 内存扫描已经成功救回部分库时，不把 DTrace 补采失败当作彻底失败。
+        report = (report + "\n" if report else "") + f"DTrace 补采提示：{final_error}"
+        final_error = None
+    return _merge_capture_results(
+        memory_result,
+        dtrace_result,
+        elapsed=time.monotonic() - started,
+        error=final_error,
+        report=report,
+    )
 
 
 # 在指定微信 PID 上监听固定前缀的 key 行，并逐个调用验证器。
@@ -587,11 +881,15 @@ def _capture_keys_dtrace(
     on_candidate: Callable[[str], object] | None = None,
     on_status: Callable[[str], object] | None = None,
     stop_event: object | None = None,
+    required_databases: set[str] | None = None,
+    initial_covered: Iterable[str] | None = None,
 ) -> CaptureResult:
     started = time.monotonic()
     candidates: list[str] = []
     seen: set[str] = set()
     validated_records: list[KeyRecord] = []
+    covered: set[str] = set(initial_covered or ())
+    required: set[str] = set(required_databases or ())
     process: subprocess.Popen[bytes] | None = None
     selector: selectors.BaseSelector | None = None
     stderr_details: list[str] = []
@@ -659,7 +957,13 @@ def _capture_keys_dtrace(
                     continue
                 record = save_validated_key(candidate, database_names, key_path)
                 validated_records.append(record)
+                covered.update(record.validated_databases)
                 _notify(on_status, f"候选密钥 {masked} 已验证并保存")
+                if required and required.issubset(covered):
+                    _notify(on_status, "全部目标数据库密钥已集齐，提前结束 DTrace 监听")
+                    break
+            if required and required.issubset(covered):
+                break
             if process.poll() is not None and not events:
                 process_exited_early = True
                 break
@@ -686,7 +990,7 @@ def _capture_keys_dtrace(
 def get_capture_prerequisite() -> tuple[bool | None, str, str]:
     sip_disabled, detail = get_sip_status()
     if sip_disabled is True:
-        return True, "关闭 macOS SIP", "可进行 DTrace 采集"
+        return True, "关闭 macOS SIP", "可自动扫描微信进程内存并按需回落 DTrace"
     if sip_disabled is False:
         return False, "关闭 macOS SIP", "需在恢复模式手动关闭"
     return None, "关闭 macOS SIP", detail or "请在终端检查 csrutil status"
@@ -798,10 +1102,12 @@ __all__ = [
     "DTraceError",
     "KeyRecord",
     "KeyStoreError",
+    "MEM_KEY_LINE_RE",
     "PROBE_SPEC",
     "WECHAT_EXECUTABLE",
     "WECHAT_INFO_PLIST",
     "WeChatStatus",
+    "build_db_key_scanner",
     "build_dtrace_program",
     "capture_keys",
     "check_capture_probe",
@@ -826,4 +1132,5 @@ __all__ = [
     "reset_key_file",
     "save_key_records",
     "save_validated_key",
+    "scan_memory_keys_macos",
 ]

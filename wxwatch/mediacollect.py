@@ -28,10 +28,11 @@ def _safe_name(name: str) -> str:
 
 class MediaCollector:
     def __init__(self, wechat_root: Path, parser, image_key: bytes | None = None,
-                 copy: bool = False):
+                 copy: bool = False, xor_key: int | None = None):
         self.root = Path(wechat_root)
         self.parser = parser
         self.image_key = image_key
+        self.xor_key = xor_key
         self.copy = copy
         # 会话 username -> 显示名（remark/nickname 优先）
         self._names: dict[str, str] = {}
@@ -88,7 +89,7 @@ class MediaCollector:
         """放一个文件，返回处置方式。"""
         dst_dir.mkdir(parents=True, exist_ok=True)
         if decode_image:
-            raw = decode_dat(src, self.image_key)
+            raw = decode_dat(src, self.image_key, self.xor_key)
             if raw is not None:
                 ext = ".jpg"
                 if raw[:4] == b"\x89PNG": ext = ".png"
@@ -187,17 +188,15 @@ def main(argv=None):
     dec = Decryptor(ds, keys, project / "mirror")
     parser = Parser(dec, ds.parent)
 
-    image_key = None
-    cfg = project / "config.json"
-    if cfg.exists():
-        try:
-            ik = json.loads(cfg.read_text()).get("image_key")
-            from wxwatch.imagedat import parse_image_key
-            image_key = parse_image_key(ik)
-        except Exception:
-            pass
+    from wxwatch.imagedat import load_image_keys
+    from wxwatch.imagekey import CONFIG_FILE, ensure_image_key_offline
 
-    mc = MediaCollector(ds.parent, parser, image_key=image_key, copy=args.copy)
+    image_key, xor_key = load_image_keys(CONFIG_FILE)
+    if not image_key:
+        if ensure_image_key_offline(ds.parent, log=print):
+            image_key, xor_key = load_image_keys(CONFIG_FILE)
+
+    mc = MediaCollector(ds.parent, parser, image_key=image_key, xor_key=xor_key, copy=args.copy)
     print("[*] 构建会话/媒体映射…")
     mc.build_maps(project / "output" / "messages.jsonl")
     print(f"    已知会话 {len(mc._names)} 个，媒体映射 {len(mc._media_map)} 条")

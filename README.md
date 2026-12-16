@@ -6,7 +6,7 @@
 
 | 系统 | 入口 | 能力 |
 | --- | --- | --- |
-| macOS | `python app.py` | DTrace 采集密钥，导出 HTML / 纯文本 / PDF / SQLite |
+| macOS | `python app.py` | 自动扫描进程内存采集密钥（按需回落 DTrace），导出 HTML / 纯文本 / PDF / SQLite |
 | Linux、Windows | `python main.py` | 从进程内存提取 SQLCipher 密钥，解析、监听、图形界面 |
 
 不支持旧版 Windows 微信 3.x（`WeChat Files/<wxid>/Msg`）。
@@ -91,9 +91,9 @@ python -m pip install -r requirements.txt
 1. 在“系统设置 → 隐私与安全性 → 完全磁盘访问权限”中给 Terminal 或 Python 授权。
 2. DTrace 需要关闭 SIP：恢复模式终端执行 `csrutil disable` 后重启。程序不会改 SIP。
 3. 启动并登录微信，然后运行 `python app.py`。
-4. 点击“启动采集”。弹出密码框时输入一次开机密码，同一终端里短时间内会复用 sudo 缓存。60 秒内登录或打开几个会话。验证通过的密钥写入
+4. 点击“启动采集”。弹出密码框时输入一次开机密码，同一终端里短时间内会复用 sudo 缓存。程序会优先自动扫描微信进程内存（无需手动点开会话）；只有存在未覆盖的冷门分库时才会自动回落 DTrace 监听，并在缺口库集齐后立即提前结束。验证通过的密钥写入
    `~/Library/Application Support/WeChatExport/wechat_cccryptor_keys.json`。
-5. 选择会话后导出。HTML 生成 `index.html` 和 `media/`，TXT 生成 `chat.txt`，
+5. 选择会话后导出（可按起止时间段筛选，留空为全部，不存在或无消息的时间段自动跳过）。HTML 生成 `index.html` 和 `media/`，TXT 生成 `chat.txt`，
    PDF 生成 `chat.pdf`，SQLite 仅在点击“导出 SQLite”时生成 `chat.sqlite`。
    密钥页的“一键设置依赖”会安装缺失的 Python 包，并在没有 ffmpeg 时执行 `brew install ffmpeg`。
 
@@ -107,9 +107,8 @@ HEVC 视频转成 H.264、wxgf 图片转成 JPEG 的结果缓存在 `~/Library/A
 
 图片和表情：
 
-- V2 图片密钥由 `Documents/app_data/**/kvcomm/key_<code>_*.statistic` 里的 code 和 wxid 推导：
-  `md5(code + wxid)` 前 16 位十六进制字符为 AES 密钥，`code & 0xFF` 为尾段 XOR 密钥。导出时自动推导并写入
-  `config.json`，也可以点“采集图片密钥”。推导结果会先用本地图片验证。
+- V2 图片密钥在 macOS / Windows / Linux 上均优先从本机 `kvcomm` 统计文件名（`key_<code>_*.statistic` / `key_reportnow_<code>_*.statistic` 等）和 wxid 离线推导：
+  `md5(code + wxid)` 前 16 位十六进制字符为 AES 密钥，`code & 0xFF` 为尾段 XOR 密钥（零交互、免提权）。导出或执行 `extract-image-key` 时会自动推导并写入 `config.json`，推导结果会先用本地 V2 图片验证。
 - 部分图片是微信的 `wxgf`（HEVC）格式，语音 SILK 和 HEVC 视频也需要 ffmpeg。
   密钥页“一键设置依赖”会安装它。从 Finder 启动时，还会查找 `/opt/homebrew/bin`、`/usr/local/bin` 和 `/opt/local/bin`。
 - 本地表情缓存用的是另一把未公开的密钥。导出时按消息里的 `cdnurl` / `encrypturl` 从微信 CDN
@@ -139,7 +138,7 @@ run_gui.bat
 ```
 
 常用子命令：`extract-keys`、`status`、`parse`、`watch`、`gui`、`decrypt`、
-`collect-media`、`extract-image-key`（图片密钥目前仅 Linux）。
+`collect-media`、`extract-image-key`（全平台优先从本机 `kvcomm` 离线推导，免提权；未命中时 Linux 回落进程内存扫描）。
 
 数据目录默认是 `~/Documents/xwechat_files/wxid_*/db_storage`。
 `keys.json`、`output/`、`mirror/`、`decrypted/` 在程序目录，里面是明文聊天，不要提交。

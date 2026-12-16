@@ -9,6 +9,7 @@ from PyInstaller.utils.hooks import collect_all
 ROOT = Path(SPECPATH).resolve().parent
 datas = [
     (str(ROOT / "assets"), "assets"),
+    (str(ROOT / "wxwatch" / "scan_dbkey_mac.c"), "wxwatch"),
     (str(ROOT / "wxwatch" / "scan_imgkey_mac.c"), "wxwatch"),
 ]
 binaries = []

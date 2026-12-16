@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import calendar
 import contextlib
+import datetime as _dt
 import importlib
 import os
 import shutil
@@ -34,7 +36,7 @@ from read_wechat_conversation import (
     ReaderError,
     WeChatReader,
     export_model,
-    parse_recent_days,
+    parse_time_range,
     plan_export_concurrency,
     safe_filename,
 )
@@ -176,10 +178,11 @@ def _default_export_dir() -> Path:
     return Path.home() / "WeChatExport"
 
 
-# 第一步采集说明：macOS 需要关闭 SIP 才能用 DTrace 取密钥。
+# 第一步采集说明：macOS 需要关闭 SIP 才能读取微信进程内存或运行 DTrace。
 def _capture_hint_text() -> str:
     return (
         "SIP 关闭说明：请在 macOS 恢复模式打开“终端”，执行 csrutil disable，重启后回到此页刷新。"
+        "采集时会先自动扫描微信内存（无需手动点开会话），若有未覆盖数据库再回落 DTrace 补采并在集齐后自动结束。"
         "程序不会自动修改 SIP；完成采集后可自行重新启用。"
     )
 
@@ -425,6 +428,139 @@ def _lined_entry(master: tk.Misc, **kwargs: Any) -> tk.Entry:
         font=(UI_FONT, 13),
         **kwargs,
     )
+
+
+class _DatePickerDialog(tk.Toplevel):
+    """纯 Tkinter 轻量日历弹窗，用于快捷选择起止日期（YYYY-MM-DD）。"""
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        title: str,
+        initial_text: str,
+        on_select: Callable[[str], None],
+    ) -> None:
+        super().__init__(master)
+        self.title(title)
+        self.resizable(False, False)
+        self.transient(master)
+        self.configure(bg=BG)
+        self._on_select = on_select
+        today = _dt.date.today()
+        selected = self._parse_initial(initial_text)
+        self._selected: _dt.date | None = selected
+        anchor = selected or today
+        self._year = anchor.year
+        self._month = anchor.month
+
+        card = _card(self)
+        card.pack(fill="both", expand=True, padx=16, pady=16)
+
+        nav = tk.Frame(card, bg=SURFACE)
+        nav.pack(fill="x", pady=(0, 10))
+        _ghost_button(nav, "«", lambda: self._shift_year(-1)).pack(side="left")
+        _ghost_button(nav, "‹", lambda: self._shift_month(-1)).pack(side="left", padx=(4, 0))
+        self._month_var = tk.StringVar()
+        tk.Label(
+            nav, textvariable=self._month_var, bg=SURFACE, fg=INK, font=(UI_FONT, 13, "bold"),
+        ).pack(side="left", expand=True)
+        _ghost_button(nav, "»", lambda: self._shift_year(1)).pack(side="right")
+        _ghost_button(nav, "›", lambda: self._shift_month(1)).pack(side="right", padx=(0, 4))
+
+        self._grid = tk.Frame(card, bg=SURFACE)
+        self._grid.pack(fill="both", expand=True)
+
+        footer = tk.Frame(card, bg=SURFACE)
+        footer.pack(fill="x", pady=(12, 0))
+        _ghost_button(footer, "今天", lambda: self._pick(today)).pack(side="left")
+        _ghost_button(footer, "清空", self._clear).pack(side="left", padx=(8, 0))
+        _ghost_button(footer, "取消", self.destroy).pack(side="right")
+
+        self._render_month()
+        self.grab_set()
+        self.lift()
+
+    @staticmethod
+    def _parse_initial(text: str) -> _dt.date | None:
+        cleaned = text.strip()
+        if not cleaned:
+            return None
+        head = cleaned.split()[0].replace("/", "-").replace(".", "-")
+        parts = head.split("-")
+        if len(parts) < 2:
+            return None
+        try:
+            year = int(parts[0])
+            month = int(parts[1])
+            if not (1 <= year <= 9999 and 1 <= month <= 12):
+                return None
+            last_day = calendar.monthrange(year, month)[1]
+            day = int(parts[2]) if len(parts) >= 3 else 1
+            day = max(1, min(day, last_day))
+            return _dt.date(year, month, day)
+        except ValueError:
+            return None
+
+    def _shift_year(self, delta: int) -> None:
+        self._year = max(1970, min(2100, self._year + delta))
+        self._render_month()
+
+    def _shift_month(self, delta: int) -> None:
+        month = self._month + delta
+        year = self._year
+        if month < 1:
+            month = 12
+            year = max(1970, year - 1)
+        elif month > 12:
+            month = 1
+            year = min(2100, year + 1)
+        self._year, self._month = year, month
+        self._render_month()
+
+    def _pick(self, chosen: _dt.date) -> None:
+        self._on_select(chosen.strftime("%Y-%m-%d"))
+        self.destroy()
+
+    def _clear(self) -> None:
+        self._on_select("")
+        self.destroy()
+
+    def _render_month(self) -> None:
+        self._month_var.set(f"{self._year} 年 {self._month:02d} 月")
+        for widget in self._grid.winfo_children():
+            widget.destroy()
+        for col, name in enumerate(("一", "二", "三", "四", "五", "六", "日")):
+            tk.Label(
+                self._grid, text=name, width=4, bg=SURFACE, fg=MUTED, font=(UI_FONT, 11),
+            ).grid(row=0, column=col, padx=2, pady=(0, 6))
+        cal = calendar.Calendar(firstweekday=0)
+        today = _dt.date.today()
+        for row_index, week in enumerate(cal.monthdayscalendar(self._year, self._month), start=1):
+            for col_index, day in enumerate(week):
+                if day == 0:
+                    tk.Label(self._grid, text="", width=4, bg=SURFACE).grid(row=row_index, column=col_index, padx=2, pady=2)
+                    continue
+                current = _dt.date(self._year, self._month, day)
+                is_selected = self._selected == current
+                bg = ACCENT if is_selected else SURFACE
+                fg = PAPER if is_selected else INK
+                hover = ACCENT_HOVER if is_selected else GHOST_HOVER
+                cell = tk.Label(
+                    self._grid,
+                    text=str(day),
+                    width=4,
+                    pady=4,
+                    bg=bg,
+                    fg=fg,
+                    cursor="hand2",
+                    font=(UI_FONT, 12, "bold" if current == today else "normal"),
+                    highlightthickness=1 if current == today and not is_selected else 0,
+                    highlightbackground=LINE,
+                )
+                cell.grid(row=row_index, column=col_index, padx=2, pady=2)
+                cell.bind("<Button-1>", lambda _e, d=current: self._pick(d))
+                cell.bind("<Enter>", lambda _e, w=cell, c=hover: w.configure(bg=c))
+                cell.bind("<Leave>", lambda _e, w=cell, c=bg: w.configure(bg=c))
 
 
 class WeChatExportApp(tk.Tk):
@@ -817,12 +953,36 @@ class WeChatExportApp(tk.Tk):
                 row=row, column=0, sticky="w", padx=(0, 20), pady=(0, 0 if last else 12),
             )
 
-        form_label(0, "最近天数")
-        days_line = tk.Frame(options, bg=SURFACE)
-        days_line.grid(row=0, column=1, sticky="w", pady=(0, 12))
-        self.recent_days_entry = _lined_entry(days_line, width=8)
-        self.recent_days_entry.pack(side="left")
-        tk.Label(days_line, text="留空为全部", bg=SURFACE, fg=MUTED, font=(UI_FONT, 12)).pack(side="left", padx=(10, 0))
+        form_label(0, "时间段")
+        range_box = tk.Frame(options, bg=SURFACE)
+        range_box.grid(row=0, column=1, sticky="ew", pady=(0, 12))
+        range_line = tk.Frame(range_box, bg=SURFACE)
+        range_line.pack(anchor="w")
+        self.start_time_var = tk.StringVar(value="")
+        self.end_time_var = tk.StringVar(value="")
+        self.start_time_entry = _lined_entry(range_line, textvariable=self.start_time_var, width=14)
+        self.start_time_entry.pack(side="left")
+        self.start_date_button = _ghost_button(
+            range_line, "选择", lambda: self._open_date_picker("选择开始日期", self.start_time_var),
+        )
+        self.start_date_button.pack(side="left", padx=(6, 0))
+        tk.Label(range_line, text="至", bg=SURFACE, fg=MUTED, font=(UI_FONT, 12)).pack(side="left", padx=(10, 10))
+        self.end_time_entry = _lined_entry(range_line, textvariable=self.end_time_var, width=14)
+        self.end_time_entry.pack(side="left")
+        self.end_date_button = _ghost_button(
+            range_line, "选择", lambda: self._open_date_picker("选择结束日期", self.end_time_var),
+        )
+        self.end_date_button.pack(side="left", padx=(6, 0))
+        self.clear_range_button = _ghost_button(range_line, "清空", self._clear_time_range)
+        self.clear_range_button.pack(side="left", padx=(8, 0))
+        tk.Label(
+            range_box,
+            text="留空为全部（格式 YYYY-MM-DD，不存在或无消息的时间段自动跳过）",
+            bg=SURFACE,
+            fg=MUTED,
+            font=(UI_FONT, 11),
+            anchor="w",
+        ).pack(anchor="w", pady=(6, 0))
         form_label(1, "并发")
         self.concurrency_var = tk.StringVar(value=self._concurrency_caption(1))
         tk.Label(
@@ -981,7 +1141,7 @@ class WeChatExportApp(tk.Tk):
         self.captured_list_var.set("暂无")
         self._reload_keys()
 
-    # 在后台线程执行 DTrace 采集，GUI 只接收脱敏状态。
+    # 在后台线程优先自动扫描微信内存，有缺口库再回落 DTrace 差量补采，GUI 只接收脱敏状态。
     def _start_capture(self) -> None:
         status = detect_wechat()
         if not status.running or status.pid is None:
@@ -994,15 +1154,17 @@ class WeChatExportApp(tk.Tk):
         if isinstance(capture_button, FlatButton):
             capture_button.set_enabled(False)
         duration = 60
-        self._set_status(self.capture_var, self.capture_mark, "pending", "正在检查采集条件。需要授权时只会弹出一次密码框。")
+        self._set_status(self.capture_var, self.capture_mark, "pending", "正在准备自动扫描微信内存。需要授权时只会弹出一次密码框。")
         self._captured_masks = []
-        listening_hint = "授权后会监听约 60 秒，请在微信中打开几个会话。"
+        listening_hint = "授权后将优先自动扫描微信内存（无需手动点开会话）；如仍有缺口库会自动进入 DTrace 补采并在集齐后提前结束。"
         self.captured_list_var.set(listening_hint)
 
-        # 把采集倒计时安全地投递到 Tk 主线程。
+        # 把 DTrace 补采倒计时安全地投递到 Tk 主线程。
         def on_tick(remaining: int) -> None:
+            if remaining <= 0:
+                return
             self._post_ui(lambda remaining=remaining: self._set_status(
-                self.capture_var, self.capture_mark, "pending", f"正在采集 · 剩余 {remaining} 秒",
+                self.capture_var, self.capture_mark, "pending", f"DTrace 补采中 · 剩余 {remaining} 秒",
             ))
 
         # 把已经脱敏的候选 key 投递到界面。
@@ -1015,18 +1177,18 @@ class WeChatExportApp(tk.Tk):
         def on_status(detail: str) -> None:
             self._post_ui(lambda text=detail: self._set_status(self.capture_var, self.capture_mark, "pending", text))
 
-        # 在后台线程先检查 DTrace probe，再开始 60 秒监听。
+        # 在后台线程收集目标数据库清单，优先主动扫描内存，再按需差量回落 DTrace。
         def worker() -> None:
             try:
-                probe_ok, probe_detail = check_capture_probe(status.pid or 0)
-                if not probe_ok:
-                    self._post_ui(
-                        lambda: self._capture_finished(
-                            CaptureResult((), (), 0.0, None, probe_detail or "密钥采集不可用"),
-                            capture_button,
-                        )
-                    )
-                    return
+                catalog = self.reader.catalog()
+                target_databases = (
+                    *catalog.message_paths,
+                    *catalog.media_paths,
+                    *catalog.contact_paths,
+                    *catalog.session_paths,
+                    *catalog.resource_paths,
+                    *catalog.emoticon_paths,
+                )
                 result = capture_keys(
                     status.pid or 0,
                     self.reader.validate_candidate_key,
@@ -1035,6 +1197,7 @@ class WeChatExportApp(tk.Tk):
                     on_tick=on_tick,
                     on_candidate=on_candidate,
                     on_status=on_status,
+                    target_databases=target_databases,
                 )
                 self._post_ui(lambda: self._capture_finished(result, capture_button))
             except Exception as exc:
@@ -1127,7 +1290,7 @@ class WeChatExportApp(tk.Tk):
             if result.report:
                 lines.extend(["", result.report])
             return "采集成功", "\n".join(lines)
-        lines = ["密钥采集完成，但没有候选通过验证。请在监听的 60 秒内打开几个微信会话。"]
+        lines = ["密钥采集完成，但没有候选通过验证。请确认微信已登录、SIP 已关闭；若仍未命中可在 DTrace 补采期间打开几个微信会话。"]
         if result.report:
             lines.extend(["", result.report])
         return "采集未验证通过", "\n".join(lines)
@@ -1335,6 +1498,15 @@ class WeChatExportApp(tk.Tk):
         else:
             self._export_note.pack_forget()
 
+    # 打开日历选择弹窗，把选中的日期回填到起止输入框。
+    def _open_date_picker(self, title: str, target: tk.StringVar) -> None:
+        _DatePickerDialog(self, title, target.get(), target.set)
+
+    # 清空时间段，恢复为导出全部消息。
+    def _clear_time_range(self) -> None:
+        self.start_time_var.set("")
+        self.end_time_var.set("")
+
     # 选择导出目录。
     def _choose_export_dir(self) -> None:
         selected = filedialog.askdirectory(title="选择导出目录", initialdir=self.export_dir_var.get() or str(Path.home()))
@@ -1362,11 +1534,14 @@ class WeChatExportApp(tk.Tk):
         selected = list(self.selected_conversations)
         if not selected or self._worker_busy:
             return
+        start_text = self.start_time_entry.get().strip()
+        end_text = self.end_time_entry.get().strip()
         try:
-            days = parse_recent_days(self.recent_days_entry.get())
+            start_ts, end_ts = parse_time_range(start_text, end_text)
         except ReaderError as exc:
             self._show_copyable_dialog("输入无效", str(exc))
             return
+        has_time_filter = start_ts is not None or end_ts is not None
         destination = Path(self.export_dir_var.get()).expanduser()
         try:
             ensure_key_path_outside_export(self.key_path, destination)
@@ -1389,8 +1564,9 @@ class WeChatExportApp(tk.Tk):
         # 多个会话并行读取。每个会话内部再用媒体线程做解密和转码。
         def worker() -> None:
             exported: list[Path | None] = [None] * len(selected)
+            skipped: list[str] = []
             failures: list[str] = []
-            failure_lock = threading.Lock()
+            result_lock = threading.Lock()
             started = 0
             started_lock = threading.Lock()
             total = len(selected)
@@ -1406,13 +1582,18 @@ class WeChatExportApp(tk.Tk):
                     model = self.reader.read_conversation(
                         conversation.conversation_id,
                         self.key_records,
-                        recent_days=days,
+                        start_time=start_text or None,
+                        end_time=end_text or None,
                         media_mode="thread",
                         media_workers=media_workers,
                     )
+                    if has_time_filter and not model["messages"]:
+                        with result_lock:
+                            skipped.append(title)
+                        return
                     exported[index] = export_model(model, fmt, self._export_directory(conversation, destination, multiple))
                 except Exception as exc:
-                    with failure_lock:
+                    with result_lock:
                         failures.append(f"{title}：{_safe_error_message(exc)}")
 
             try:
@@ -1421,10 +1602,14 @@ class WeChatExportApp(tk.Tk):
                     for future in futures:
                         future.result()
             except Exception as exc:
-                with failure_lock:
+                with result_lock:
                     failures.append(_safe_error_message(exc))
             finished = [path for path in exported if path is not None]
-            self._post_ui(lambda finished=finished, failures=list(failures): self._export_batch_finished(finished, failures))
+            self._post_ui(
+                lambda finished=finished, failures=list(failures), skipped=list(skipped): self._export_batch_finished(
+                    finished, failures, skipped
+                )
+            )
 
         threading.Thread(target=worker, name="wechat-export", daemon=True).start()
 
@@ -1460,25 +1645,40 @@ class WeChatExportApp(tk.Tk):
         self._set_status(self.deps_var, self.deps_mark, "err", "依赖安装失败")
         self._show_copyable_dialog("依赖安装失败", detail)
 
-    # 汇总批量导出的成功路径和失败原因。
-    def _export_batch_finished(self, exported: list[Path], failures: list[str]) -> None:
+    # 汇总批量导出的成功路径、跳过会话和失败原因。
+    def _export_batch_finished(
+        self,
+        exported: list[Path],
+        failures: list[str],
+        skipped: list[str] | None = None,
+    ) -> None:
+        skipped_list = list(skipped or ())
         self._worker_busy = False
         self._set_export_buttons(True)
         if exported:
             self.last_file_path = exported[-1]
             self._show_export_note(filename=exported[-1].name)
-        lines = [f"成功 {len(exported)} 个，失败 {len(failures)} 个。"]
+        summary = f"成功 {len(exported)} 个" + (f"，跳过 {len(skipped_list)} 个（所选时间段无消息）" if skipped_list else "") + f"，失败 {len(failures)} 个。"
+        lines = [summary]
         if exported:
             lines.append("")
             lines.extend(str(path) for path in exported)
+        if skipped_list:
+            lines.append("")
+            lines.append("已自动跳过（所选时间段内无消息）：")
+            lines.extend(skipped_list)
         if failures:
             lines.append("")
             lines.append("失败：")
             lines.extend(failures)
         message = "\n".join(lines)
-        if failures and not exported:
+        if failures and not exported and not skipped_list:
             self._show_export_note("导出失败")
             self._show_copyable_dialog("导出失败", message)
+            return
+        if skipped_list and not exported and not failures:
+            self._show_export_note("所选时间段内无消息，已自动跳过")
+            self._show_copyable_dialog("已自动跳过", message)
             return
         self._show_export_note("导出完成" if not failures else "部分导出完成")
         self._show_copyable_dialog("导出完成" if not failures else "部分导出完成", message)

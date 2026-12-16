@@ -176,6 +176,63 @@ def login_directories(home: Path | None = None) -> list[Path]:
     return _dedupe(directories)
 
 
+def _kvcomm_under(root: Path) -> list[Path]:
+    """收集单个微信配置/数据根目录下的 kvcomm 目录（兼容 net / net_N / ilink 与 app_data 嵌套）。"""
+    if not root.is_dir():
+        return []
+    found: list[Path] = []
+    for pattern in (
+        "net/kvcomm",
+        "net_*/kvcomm",
+        "ilink/kvcomm",
+        "app_data/net/kvcomm",
+        "app_data/net_*/kvcomm",
+        "app_data/ilink/kvcomm",
+        "app_data/**/kvcomm",
+    ):
+        try:
+            for candidate in root.glob(pattern):
+                if candidate.is_dir():
+                    found.append(candidate)
+        except OSError:
+            continue
+    return found
+
+
+def kvcomm_directories(account_root: Path | None = None, home: Path | None = None) -> list[Path]:
+    """定位微信 4.x 各平台的 kvcomm 目录（macOS / Windows / Linux）。
+
+    - macOS: ~/Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data/{net,ilink}/kvcomm
+    - Windows: %APPDATA%/Tencent/xwechat/{net,net_*,ilink}/kvcomm
+    - Linux: ~/.xwechat/{net,net_*,ilink}/kvcomm 及 ~/.config/Tencent/xwechat 等
+    优先检查 account_root 相邻目录，避免测试或自定义目录被全局目录干扰；
+    使用 _default_home() 自动还原 sudo 下的真实用户主目录。
+    """
+    found: list[Path] = []
+    if account_root is not None:
+        documents = account_root.parent.parent
+        found.extend(_kvcomm_under(documents))
+        found.extend(_kvcomm_under(account_root.parent))
+        if home is None and found:
+            return _dedupe(found)
+    base = home if home is not None else _default_home()
+    roots: list[Path] = [
+        base
+        / "Library"
+        / "Containers"
+        / "com.tencent.xinWeChat"
+        / "Data"
+        / "Documents",
+        _appdata(home) / "Tencent" / "xwechat",
+        base / ".xwechat",
+        base / ".config" / "Tencent" / "xwechat",
+        base / ".local" / "share" / "xwechat",
+    ]
+    for root in roots:
+        found.extend(_kvcomm_under(root))
+    return _dedupe(found)
+
+
 def account_folder_key(name: str) -> str | None:
     """``wxid_xxx_a9d3`` 与登录目录 ``wxid_xxx`` 合成同一个账号键。"""
     if not str(name).startswith("wxid_"):
