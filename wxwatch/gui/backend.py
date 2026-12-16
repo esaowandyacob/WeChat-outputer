@@ -147,12 +147,94 @@ class Backend:
             return p, p
         return None, None
 
+    def session_msg_stats(self, refresh: bool = False, cancel=None) -> dict[str, dict]:
+        """统计每个有消息会话的条数与最早/最晚消息时间戳（跨消息分片合并）。"""
+        if not refresh and getattr(self, "_msg_stats", None) is not None:
+            return self._msg_stats
+        stats: dict[str, dict] = {}
+        by_db: dict[str, list[tuple[str, str]]] = {}
+        for rel, table, talker in self.parser._resolve_msg_tables():
+            if cancel and cancel():
+                return {}
+            by_db.setdefault(rel, []).append((table, talker))
+        for rel, items in by_db.items():
+            if cancel and cancel():
+                return {}
+            try:
+                conn = self.dec.connect(rel)
+            except Exception:
+                continue
+            try:
+                for table, talker in items:
+                    if cancel and cancel():
+                        return {}
+                    try:
+                        with mute_c_stderr():
+                            row = conn.execute(
+                                f'SELECT count(*), min(create_time), max(create_time) FROM "{table}"'
+                            ).fetchone()
+                    except Exception:
+                        continue
+                    if not row or not row[0]:
+                        continue
+                    cnt = int(row[0])
+                    min_ts = _norm_ts(row[1])
+                    max_ts = _norm_ts(row[2])
+                    prev = stats.get(talker)
+                    if prev is None:
+                        stats[talker] = {"count": cnt, "min_ts": min_ts, "max_ts": max_ts}
+                    else:
+                        prev["count"] += cnt
+                        if min_ts is not None and (prev["min_ts"] is None or min_ts < prev["min_ts"]):
+                            prev["min_ts"] = min_ts
+                        if max_ts is not None and (prev["max_ts"] is None or max_ts > prev["max_ts"]):
+                            prev["max_ts"] = max_ts
+            finally:
+                conn.close()
+        self._msg_stats = stats
+        self._present = set(stats)
+        return stats
+
+    def exportable_sessions(self, refresh: bool = False, cancel=None) -> list[dict]:
+        """返回可导出的有消息会话列表（附带条数与起止时间），按最近消息倒序。"""
+        stats = self.session_msg_stats(refresh=refresh, cancel=cancel)
+        if cancel and cancel():
+            return []
+        by_user = {s["username"]: s for s in self.sessions(refresh=refresh)}
+        items: list[dict] = []
+        for talker, st in stats.items():
+            base = by_user.get(talker)
+            if base:
+                rec = dict(base)
+            else:
+                rec = {
+                    "username": talker,
+                    "display_name": self.parser.display_name(talker) or talker,
+                    "type": "group" if talker.endswith("@chatroom") else "single",
+                    "last_time": fmt_ts(st["max_ts"]) if st["max_ts"] else None,
+                    "last_msg_preview": "",
+                }
+            rec["msg_count"] = st["count"]
+            rec["first_ts"] = st["min_ts"]
+            rec["last_ts"] = st["max_ts"]
+            rec["first_time"] = fmt_ts(st["min_ts"]) if st["min_ts"] else ""
+            if not rec.get("last_time") and st["max_ts"]:
+                rec["last_time"] = fmt_ts(st["max_ts"])
+            items.append(rec)
+        items.sort(key=lambda s: (s.get("last_ts") or 0, s.get("last_time") or ""), reverse=True)
+        return items
+
     # ---------- 消息（按会话，直接查镜像库） ----------
 
-    def messages_for(self, talker: str, limit: int = 300,
-                     before: tuple[str, int] | None = None) -> list[dict]:
-        """取某会话最近 limit 条消息（跨分片合并）。
-        before: (db_rel, local_id) 分页上界，取更早的消息。"""
+    def messages_for(self, talker: str, limit: int | None = 300,
+                     before: tuple[str, int] | None = None,
+                     start_ts: int | None = None,
+                     end_ts: int | None = None) -> list[dict]:
+        """取某会话的消息（跨分片合并），支持可选条数上限与起止时间戳过滤。
+
+        before: (db_rel, local_id) 分页上界，取更早的消息。
+        start_ts / end_ts: Unix 秒级时间戳闭区间 [start_ts, end_ts]（自动兼容毫秒级 create_time）。
+        """
         tables = [(rel, t) for rel, t, u in self.parser._resolve_msg_tables()
                   if u == talker]
         out: list[dict] = []
@@ -165,15 +247,26 @@ class Backend:
                 n2i = self.parser.name2id(rel, conn)
                 sql = (f'SELECT local_id, server_id, local_type, sort_seq, real_sender_id,'
                        f' create_time, message_content, packed_info_data FROM "{table}"')
-                params: tuple = ()
+                conds: list[str] = []
+                params: list = []
                 if before and before[0] == rel:
-                    sql += " WHERE local_id < ?"
-                    params = (before[1],)
-                sql += " ORDER BY local_id DESC LIMIT ?"
-                params += (limit,)
+                    conds.append("local_id < ?")
+                    params.append(before[1])
+                if start_ts is not None:
+                    conds.append("(CASE WHEN create_time > 1000000000000 THEN create_time / 1000 ELSE create_time END) >= ?")
+                    params.append(int(start_ts))
+                if end_ts is not None:
+                    conds.append("(CASE WHEN create_time > 1000000000000 THEN create_time / 1000 ELSE create_time END) <= ?")
+                    params.append(int(end_ts))
+                if conds:
+                    sql += " WHERE " + " AND ".join(conds)
+                sql += " ORDER BY local_id DESC"
+                if limit is not None:
+                    sql += " LIMIT ?"
+                    params.append(int(limit))
                 try:
                     with mute_c_stderr():
-                        rows = conn.execute(sql, params).fetchall()
+                        rows = conn.execute(sql, tuple(params)).fetchall()
                 except Exception:
                     continue  # 撕裂镜像：跳过该分片，下次刷新自愈
                 for row in rows:
@@ -183,8 +276,10 @@ class Backend:
                         continue
             finally:
                 conn.close()
-        out.sort(key=lambda m: m.get("sort_seq") or 0)
-        return out[-limit:]
+        out.sort(key=lambda m: (m.get("sort_seq") or 0, m.get("timestamp") or 0, m.get("local_id") or 0))
+        if limit is not None:
+            return out[-limit:]
+        return out
 
     # ---------- 搜索（扫解析产物 messages.jsonl） ----------
 
@@ -257,11 +352,26 @@ class Backend:
                               verbose=False, persist=False, on_message=on_message)
 
 
+def _norm_ts(ts) -> int | None:
+    if ts is None:
+        return None
+    try:
+        val = int(ts)
+    except (TypeError, ValueError):
+        return None
+    if val <= 0:
+        return None
+    if val > 10**12:
+        val //= 1000
+    return val
+
+
 def fmt_ts(ts) -> str:
-    if not ts:
+    val = _norm_ts(ts)
+    if val is None:
         return "-"
     try:
-        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(ts)))
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(val))
     except (ValueError, OverflowError, OSError):
         return str(ts)
 

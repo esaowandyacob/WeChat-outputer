@@ -431,6 +431,42 @@ def _kvcomm_codes(account_root: Path, home: Path | None = None) -> list[int]:
     return codes
 
 
+_ASN1_U32_RE = re.compile(rb"\x02(?:\x04(....)|\x05\x00(....))", re.S)
+
+
+def _cdncomm_codes(account_root: Path, home: Path | None = None) -> list[int]:
+    """从 cdncomm/cdninfo*.cache 的 ASN.1 4 字节整数记录中提取候选 UIN。"""
+    from wxwatch.dataroot import cdncomm_cache_files
+
+    codes: list[int] = []
+    seen: set[int] = set()
+    for cache_file in cdncomm_cache_files(account_root, home=home):
+        try:
+            if cache_file.stat().st_size > 8 * 1024 * 1024:
+                continue
+            data = cache_file.read_bytes()
+        except OSError:
+            continue
+        for match in _ASN1_U32_RE.finditer(data):
+            raw = match.group(1) or match.group(2)
+            value = struct.unpack(">I", raw)[0]
+            if value > 10000 and value not in seen:
+                seen.add(value)
+                codes.append(value)
+    return codes
+
+
+def _candidate_codes(account_root: Path, home: Path | None = None) -> list[int]:
+    """汇总离线推导候选 UIN：优先 kvcomm 统计文件名，其次 cdncomm 缓存。"""
+    codes = _kvcomm_codes(account_root, home=home)
+    seen = set(codes)
+    for code in _cdncomm_codes(account_root, home=home):
+        if code not in seen:
+            seen.add(code)
+            codes.append(code)
+    return codes
+
+
 def _wxid_candidates(account_root: Path) -> list[str]:
     """目录名形如 wxid_xxx_a9d3，推导用的是去掉末尾 4 位后缀的 wxid。"""
     name = account_root.name
@@ -446,6 +482,8 @@ def derive_image_key_offline(account_root: Path, home: Path | None = None) -> tu
     """微信 4.x 通用离线推导（macOS / Windows / Linux）：
     aes_key = md5(code + wxid) 的前 16 个十六进制字符，xor_key = code & 0xFF。
 
+    候选 code 来源：kvcomm 统计文件名、以及 cdncomm/cdninfo*.cache（应对 Windows
+    微信 4.x 中 kvcomm 文件名 uin 恒为 0 的情况）。
     推导结果必须能解开本地 V2 图片的第一块才返回，避免把错误密钥写进配置。
     """
     from Crypto.Cipher import AES
@@ -455,7 +493,7 @@ def derive_image_key_offline(account_root: Path, home: Path | None = None) -> tu
     blocks = _v2_samples(account_root)
     if not blocks:
         return None
-    for code in _kvcomm_codes(account_root, home=home):
+    for code in _candidate_codes(account_root, home=home):
         for wxid in _wxid_candidates(account_root):
             key = hashlib.md5(f"{code}{wxid}".encode("utf-8")).hexdigest()[:16]
             cipher = AES.new(key.encode("ascii"), AES.MODE_ECB)

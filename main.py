@@ -161,7 +161,7 @@ def cmd_extract_image_key(_args):
     if derived:
         return
     if sys.platform == "win32":
-        sys.exit("[ERR] 未能从本机 kvcomm 目录离线推导出图片密钥（可能尚未收到 V2 图片或缺少 kvcomm 统计文件）。")
+        sys.exit("[ERR] 未能从本机微信配置（kvcomm / cdncomm）离线推导出图片密钥（可能尚未收到 V2 图片或缺少相关配置缓存）。")
     if os.geteuid() != 0:
         sys.exit("[ERR] 离线推导未命中；回落进程内存扫描需要 root：\n"
                  "      sudo .venv/bin/python main.py extract-image-key\n"

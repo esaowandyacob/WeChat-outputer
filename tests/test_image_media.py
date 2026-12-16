@@ -330,3 +330,46 @@ def test_derive_image_key_offline_windows_and_linux_and_reportnow(tmp_path: Path
     rn_img.parent.mkdir(parents=True)
     rn_img.write_bytes(encode_v2(JPEG, rn_key.encode(), rn_code & 0xFF))
     assert derive_image_key_offline(rn_account, home=rn_home) == (rn_key, rn_code & 0xFF)
+
+
+def test_derive_image_key_offline_windows_cdncomm_when_kvcomm_uin_is_zero(tmp_path: Path) -> None:
+    """回归：Windows 微信 4.x 的 kvcomm 文件名里 uin 恒为 0 时，从 cdninfo_new.cache 提取 UIN。"""
+    from wxwatch.imagekey import derive_image_key_offline
+
+    win_home = tmp_path / "win_home"
+    win_code = 902119850
+    # kvcomm 中仅有 uin=0 的统计文件
+    win_kv = win_home / "AppData" / "Roaming" / "Tencent" / "xwechat" / "net" / "kvcomm"
+    win_kv.mkdir(parents=True)
+    (win_kv / "key_0_4065599501_1_1797427253_23000_3600_input.statistic").write_bytes(b"")
+    # cdncomm/cdninfo_new.cache 中包含 ASN.1 4 字节大端整数编码的 UIN
+    cdn = win_home / "AppData" / "Roaming" / "Tencent" / "xwechat" / "net" / "cdncomm" / "cdninfo_new.cache"
+    cdn.parent.mkdir(parents=True)
+    cdn.write_bytes(b"\x30\x10\x02\x01\x01\x02\x04" + struct.pack(">I", win_code) + b"\x02\x01\x00")
+
+    win_account = win_home / "xwechat_files" / "wxid_win4zero_a9d3"
+    win_key = hashlib.md5(f"{win_code}wxid_win4zero".encode()).hexdigest()[:16]
+    win_img = win_account / "msg" / "attach" / "talker" / "2026-12" / "Img" / "a_t.dat"
+    win_img.parent.mkdir(parents=True)
+    win_img.write_bytes(encode_v2(JPEG, win_key.encode(), win_code & 0xFF))
+
+    assert derive_image_key_offline(win_account, home=win_home) == (win_key, win_code & 0xFF)
+
+
+def test_derive_image_key_offline_windows_legacy_wechat_kvcomm(tmp_path: Path) -> None:
+    """回归：Windows 下 xwechat/kvcomm uin=0 时也能从旧版 WeChat/*/kvcomm 找到 UIN。"""
+    from wxwatch.imagekey import derive_image_key_offline
+
+    win_home = tmp_path / "win_home"
+    win_code = 902119850
+    legacy_kv = win_home / "AppData" / "Roaming" / "Tencent" / "WeChat" / "2" / "kvcomm"
+    legacy_kv.mkdir(parents=True)
+    (legacy_kv / f"key_{win_code}_1661537335_1_1760606905_210_3600_input.statistic").write_bytes(b"")
+
+    win_account = win_home / "xwechat_files" / "wxid_legacy_a9d3"
+    win_key = hashlib.md5(f"{win_code}wxid_legacy".encode()).hexdigest()[:16]
+    win_img = win_account / "msg" / "attach" / "talker" / "2026-12" / "Img" / "b.dat"
+    win_img.parent.mkdir(parents=True)
+    win_img.write_bytes(encode_v2(JPEG, win_key.encode(), win_code & 0xFF))
+
+    assert derive_image_key_offline(win_account, home=win_home) == (win_key, win_code & 0xFF)

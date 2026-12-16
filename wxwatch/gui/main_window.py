@@ -67,6 +67,7 @@ class MainWindow(QMainWindow):
         # 页面
         from wxwatch.gui.page_home import HomePage
         from wxwatch.gui.page_conversations import ConversationsPage
+        from wxwatch.gui.page_export import ExportPage
         from wxwatch.gui.page_search import SearchPage
         from wxwatch.gui.page_live import LivePage
         from wxwatch.gui.page_log import LogPage
@@ -75,6 +76,7 @@ class MainWindow(QMainWindow):
         self._pages = [
             ("主页", HomePage(self)),
             ("会话", ConversationsPage(self)),
+            ("导出记录", ExportPage(self)),
             ("消息查询", SearchPage(self)),
             ("实时监听", LivePage(self)),
             ("运行日志", LogPage(self)),
@@ -93,6 +95,7 @@ class MainWindow(QMainWindow):
 
         self._update_status()
         self._maybe_autostart_imgkey_watch()
+        self._sync_image_key_status()
 
     # ---------- 图片密钥自动抓取守护 ----------
 
@@ -164,6 +167,17 @@ class MainWindow(QMainWindow):
         self._root_stack.setCurrentIndex(1)
         self._on_nav(self._nav.currentRow())
 
+    def _sync_image_key_status(self):
+        for _, page in self._pages:
+            if hasattr(page, "check_image_key"):
+                page.check_image_key()
+
+    def switch_to_page(self, name: str):
+        for idx, (page_name, _page) in enumerate(self._pages):
+            if page_name == name:
+                self._nav.setCurrentRow(idx)
+                return
+
     def reload_backend(self):
         try:
             self._backend = Backend()
@@ -174,6 +188,8 @@ class MainWindow(QMainWindow):
         logbus.log("后端已重新加载" if self._backend
                    else f"后端重载失败：{self._backend_error}")
         self._update_status()
+        self._maybe_autostart_imgkey_watch()
+        self._sync_image_key_status()
         # 通知各页面后端已变化
         for _, page in self._pages:
             hook = getattr(page, "on_backend_changed", None)

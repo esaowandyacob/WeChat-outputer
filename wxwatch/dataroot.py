@@ -199,11 +199,28 @@ def _kvcomm_under(root: Path) -> list[Path]:
     return found
 
 
+def _wechat_appdata_roots(home: Path | None = None) -> list[Path]:
+    base = home if home is not None else _default_home()
+    return [
+        base
+        / "Library"
+        / "Containers"
+        / "com.tencent.xinWeChat"
+        / "Data"
+        / "Documents",
+        _appdata(home) / "Tencent" / "xwechat",
+        _appdata(home) / "Tencent" / "WeChat",
+        base / ".xwechat",
+        base / ".config" / "Tencent" / "xwechat",
+        base / ".local" / "share" / "xwechat",
+    ]
+
+
 def kvcomm_directories(account_root: Path | None = None, home: Path | None = None) -> list[Path]:
-    """定位微信 4.x 各平台的 kvcomm 目录（macOS / Windows / Linux）。
+    """定位微信 4.x 各平台的 kvcomm 目录（macOS / Windows / Linux），含历史微信 3.x 遗留目录。
 
     - macOS: ~/Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data/{net,ilink}/kvcomm
-    - Windows: %APPDATA%/Tencent/xwechat/{net,net_*,ilink}/kvcomm
+    - Windows: %APPDATA%/Tencent/xwechat/{net,net_*,ilink}/kvcomm 与 %APPDATA%/Tencent/WeChat/*/kvcomm
     - Linux: ~/.xwechat/{net,net_*,ilink}/kvcomm 及 ~/.config/Tencent/xwechat 等
     优先检查 account_root 相邻目录，避免测试或自定义目录被全局目录干扰；
     使用 _default_home() 自动还原 sudo 下的真实用户主目录。
@@ -215,21 +232,52 @@ def kvcomm_directories(account_root: Path | None = None, home: Path | None = Non
         found.extend(_kvcomm_under(account_root.parent))
         if home is None and found:
             return _dedupe(found)
-    base = home if home is not None else _default_home()
-    roots: list[Path] = [
-        base
-        / "Library"
-        / "Containers"
-        / "com.tencent.xinWeChat"
-        / "Data"
-        / "Documents",
-        _appdata(home) / "Tencent" / "xwechat",
-        base / ".xwechat",
-        base / ".config" / "Tencent" / "xwechat",
-        base / ".local" / "share" / "xwechat",
-    ]
-    for root in roots:
+    for root in _wechat_appdata_roots(home):
         found.extend(_kvcomm_under(root))
+        if root.name.casefold() == "wechat" and root.is_dir():
+            try:
+                for candidate in root.glob("*/kvcomm"):
+                    if candidate.is_dir():
+                        found.append(candidate)
+            except OSError:
+                pass
+    return _dedupe(found)
+
+
+def cdncomm_cache_files(account_root: Path | None = None, home: Path | None = None) -> list[Path]:
+    """定位微信 4.x 的 cdncomm 缓存文件（如 net/cdncomm/cdninfo_new.cache）。
+
+    部分 Windows 微信 4.x 的 kvcomm 文件名里 uin 恒为 0，此时账号 UIN 保存在
+    cdninfo_new.cache 的 ASN.1 4 字节整数记录中。
+    """
+    patterns = (
+        "net/cdncomm/cdninfo*.cache",
+        "net_*/cdncomm/cdninfo*.cache",
+        "app_data/net/cdncomm/cdninfo*.cache",
+        "app_data/net_*/cdncomm/cdninfo*.cache",
+    )
+
+    def _under(root: Path) -> list[Path]:
+        if not root.is_dir():
+            return []
+        hits: list[Path] = []
+        for pattern in patterns:
+            try:
+                for candidate in root.glob(pattern):
+                    if candidate.is_file():
+                        hits.append(candidate)
+            except OSError:
+                continue
+        return hits
+
+    found: list[Path] = []
+    if account_root is not None:
+        found.extend(_under(account_root.parent.parent))
+        found.extend(_under(account_root.parent))
+        if home is None and found:
+            return _dedupe(found)
+    for root in _wechat_appdata_roots(home):
+        found.extend(_under(root))
     return _dedupe(found)
 
 

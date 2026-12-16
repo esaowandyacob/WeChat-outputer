@@ -1,18 +1,13 @@
-"""主页：设置 / 密钥（进程、数据目录、密钥状态与提取）+ 导出（会话 → JSON/CSV/HTML）。"""
+"""主页：设置 / 密钥（进程、数据目录、密钥状态与提取）+ 批量导出快捷入口。"""
 
-import csv
-import html
 import json
-import shutil
 import sys
 from pathlib import Path
 
 from PySide6.QtCore import QProcess, QProcessEnvironment, QThread, Signal
-from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QFileDialog,
-                               QFormLayout, QFrame, QHBoxLayout, QLabel,
-                               QLineEdit, QMessageBox, QPlainTextEdit,
-                               QProgressBar, QPushButton, QRadioButton,
-                               QScrollArea, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QFileDialog, QFormLayout, QFrame, QHBoxLayout,
+                               QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
+                               QPushButton, QScrollArea, QVBoxLayout, QWidget)
 
 from wxwatch.gui.backend import KEYS_FILE, PROJECT, cli_invocation
 from wxwatch.gui.privilege import extract_keys_gui, find_wechat_pid_safe
@@ -88,95 +83,11 @@ class _KeyCheckWorker(QThread):
         return f"⚠️ {len(keys)} 个密钥但校验失败（微信可能已重启，需重新提取）", "warn"
 
 
-class _ExportWorker(QThread):
-    progressed = Signal(int)
-    done = Signal(str, int, str)  # out_path, count, error
-
-    def __init__(self, backend, talker, name, fmt, out_dir, copy_media):
-        super().__init__()
-        self.backend, self.talker, self.name = backend, talker, name
-        self.fmt, self.out_dir, self.copy_media = fmt, out_dir, copy_media
-
-    def run(self):
-        try:
-            msgs = self.backend.messages_for(self.talker, limit=2**31 - 1)
-            n_media = 0
-            if self.copy_media:
-                mdir = self.out_dir / "media"
-                for m in msgs:
-                    for p in list(m.get("media_files") or []):
-                        fp = Path(p)
-                        if fp.exists():
-                            mdir.mkdir(exist_ok=True)
-                            dst = mdir / fp.name
-                            if not dst.exists():
-                                shutil.copy2(fp, dst)
-                                n_media += 1
-                    f = m.get("file") or {}
-                    if f.get("path") and Path(f["path"]).exists():
-                        mdir.mkdir(exist_ok=True)
-                        dst = mdir / Path(f["path"]).name
-                        if not dst.exists():
-                            shutil.copy2(f["path"], dst)
-                            n_media += 1
-            out = self.out_dir / f"{self.name}.{self.fmt}"
-            getattr(self, f"_write_{self.fmt}")(msgs, out)
-            self.done.emit(str(out), len(msgs),
-                           f"（另拷贝媒体 {n_media} 个）" if self.copy_media else "")
-        except Exception as e:
-            self.done.emit("", 0, f"导出失败: {e}")
-
-    # ---------- 各格式 ----------
-
-    @staticmethod
-    def _rows(msgs):
-        for m in msgs:
-            yield {
-                "time": m.get("time"), "chat": m.get("talker_name"),
-                "sender": m.get("sender_name") or m.get("sender"),
-                "type": m.get("type"),
-                "content": m.get("content") or m.get("title") or "",
-                "file": (m.get("file") or {}).get("name"),
-                "media": "; ".join(m.get("media_files") or []),
-                "raw": m,
-            }
-
-    def _write_json(self, msgs, out: Path):
-        rows = [r["raw"] for r in self._rows(msgs)]
-        out.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    def _write_csv(self, msgs, out: Path):
-        with open(out, "w", newline="", encoding="utf-8-sig") as f:
-            w = csv.writer(f)
-            w.writerow(["时间", "会话", "发言人", "类型", "内容", "文件名", "媒体路径"])
-            for r in self._rows(msgs):
-                w.writerow([r["time"], r["chat"], r["sender"], r["type"],
-                            r["content"], r["file"], r["media"]])
-
-    def _write_html(self, msgs, out: Path):
-        parts = ["<!doctype html><meta charset='utf-8'><title>聊天记录</title>",
-                 "<style>body{font-family:sans-serif;max-width:860px;margin:24px auto;"
-                 "background:#f5f6f7;color:#1f2329}h1{font-size:20px}"
-                 ".m{background:#fff;border-radius:10px;padding:10px 14px;margin:8px 0;"
-                 "box-shadow:0 1px 2px rgba(0,0,0,.06)}.meta{color:#8a8f99;font-size:12px;"
-                 "margin-bottom:4px}.t{color:#07c160;font-size:12px}</style>",
-                 f"<h1>{html.escape(self.name)}（{len(msgs)} 条）</h1>"]
-        for r in self._rows(msgs):
-            body = html.escape(str(r["content"] or r["file"] or ""))
-            media = f"<div class='t'>📎 {html.escape(r['media'])}</div>" if r["media"] else ""
-            parts.append(
-                f"<div class='m'><div class='meta'>{r['time']} · "
-                f"{html.escape(str(r['sender'] or r['chat'] or ''))} · {r['type']}</div>"
-                f"<div>{body}</div>{media}</div>")
-        out.write_text("\n".join(parts), encoding="utf-8")
-
-
 class HomePage(QWidget):
     def __init__(self, main):
         super().__init__()
         self.main = main
         self._proc: QProcess | None = None
-        self._worker: _ExportWorker | None = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -270,11 +181,11 @@ class HomePage(QWidget):
             tip_text = ("提示：提取数据库密钥需要读取微信进程内存（ReadProcessMemory），"
                         "Windows 下必须右键「以管理员身份运行」本程序后再点击提取。"
                         "微信重启后密钥会变化，需要重新提取。"
-                        "\n图片密钥（V2）支持从本机 kvcomm 配置离线自动推导，无需手动打开图片。")
+                        "\n图片密钥（V2）支持从本机微信配置（kvcomm / cdncomm）离线自动推导，无需手动打开图片。")
         else:
             tip_text = ("提示：当前以 root 运行，提取密钥/自动抓取均无需密码。"
                         "微信重启后密钥会变化，需要重新提取。"
-                        "\n图片密钥（V2）优先从本机 kvcomm 配置离线自动推导；"
+                        "\n图片密钥（V2）优先从本机微信配置（kvcomm / cdncomm）离线自动推导；"
                         "未命中时再由后台守护监听解码缓存自动捕获。")
         tip = QLabel(tip_text)
         tip.setProperty("muted", True)
@@ -286,62 +197,26 @@ class HomePage(QWidget):
         card = QFrame(objectName="card")
         lay = QVBoxLayout(card)
         lay.setContentsMargins(16, 16, 16, 16)
-        lay.setSpacing(12)
+        lay.setSpacing(10)
 
-        title = QLabel("导出")
+        title = QLabel("批量导出聊天记录")
         title.setStyleSheet("font-weight:600;")
         lay.addWidget(title)
 
-        form = QFormLayout()
-        form.setSpacing(12)
-
-        self.combo = QComboBox()
-        self.combo.setMinimumWidth(320)
-        form.addRow("会话", self.combo)
-
-        fmt_row = QHBoxLayout()
-        self.fmt_group = QButtonGroup(self)
-        self.fmts = {}
-        for f, label in (("json", "JSON（完整结构）"), ("csv", "CSV（表格）"),
-                         ("html", "HTML（可读页面）")):
-            rb = QRadioButton(label)
-            self.fmt_group.addButton(rb)
-            self.fmts[rb] = f
-            fmt_row.addWidget(rb)
-        self.fmt_group.buttons()[0].setChecked(True)
-        fmt_row.addStretch(1)
-        fw = QWidget()
-        fw.setLayout(fmt_row)
-        form.addRow("格式", fw)
-
-        dir_row = QHBoxLayout()
-        self.out_dir_edit = QLineEdit(str(Path.home() / "Desktop"))
-        btn_dir = make_button("浏览…", "secondary")
-        btn_dir.clicked.connect(self._browse_out_dir)
-        dir_row.addWidget(self.out_dir_edit, 1)
-        dir_row.addWidget(btn_dir)
-        dw = QWidget()
-        dw.setLayout(dir_row)
-        form.addRow("输出目录", dw)
-
-        self.media_check = QCheckBox("同时拷贝图片/视频/文件等到 media/ 子目录")
-        form.addRow("媒体文件", self.media_check)
-
-        lay.addLayout(form)
+        desc = QLabel(
+            "支持在「导出记录」页面勾选单个、多个或全选全部可导出会话，"
+            "按起止日期筛选时间范围，并导出为 HTML / JSON / CSV / TXT（可选自动解密图片与媒体）。"
+        )
+        desc.setProperty("muted", True)
+        desc.setWordWrap(True)
+        lay.addWidget(desc)
 
         row = QHBoxLayout()
-        self.btn = QPushButton("开始导出")
-        self.btn.clicked.connect(self.start_export)
-        self.progress = QProgressBar()
-        self.progress.setVisible(False)
-        row.addWidget(self.btn)
-        row.addWidget(self.progress, 1)
+        btn_go = QPushButton("前往导出记录页面")
+        btn_go.clicked.connect(lambda: self.main.switch_to_page("导出记录"))
+        row.addWidget(btn_go)
+        row.addStretch(1)
         lay.addLayout(row)
-
-        self.status = QLabel("")
-        self.status.setProperty("muted", True)
-        self.status.setWordWrap(True)
-        lay.addWidget(self.status)
         return card
 
     # ---------- 设置 / 密钥：检测 ----------
@@ -465,9 +340,14 @@ class HomePage(QWidget):
         from wxwatch.gui.backend import CONFIG_FILE
         has = False
         try:
-            has = bool(json.loads(CONFIG_FILE.read_text()).get("image_key"))
+            has = bool(json.loads(CONFIG_FILE.read_text(encoding="utf-8")).get("image_key"))
         except Exception:
             pass
+        if not has and self.main.backend:
+            try:
+                has = bool(self.main.backend.image_key())
+            except Exception:
+                has = False
         if has:
             self.imgkey_label.setText("✅ 已提取（V2 图片可显示缩略图）")
             self.imgkey_label.setStyleSheet(f"color:{ACCENT};")
@@ -480,6 +360,7 @@ class HomePage(QWidget):
 
     def extract_image_key(self):
         if self.main.backend and self.main.backend.image_key():
+            self.check_image_key()
             QMessageBox.information(self, "提示", "图片密钥已获取，无需再次抓取")
             return
         ds = self.dir_edit.text().strip()
@@ -494,7 +375,7 @@ class HomePage(QWidget):
             QMessageBox.information(
                 self,
                 "提示",
-                "未能从本机 kvcomm 目录离线推导出图片密钥（请确认账号目录下已有 V2 图片 .dat 与 kvcomm 统计文件）。",
+                "未能从本机微信配置（kvcomm / cdncomm）离线推导出图片密钥（请确认账号目录下已有 V2 图片 .dat 文件）。",
             )
             return
         if self.main.imgkey_watch_running():
@@ -506,66 +387,17 @@ class HomePage(QWidget):
         else:
             self._log("[!] 守护启动失败（本功能仅 Linux 可用）")
 
-    # ---------- 导出 ----------
-
-    def _fill(self):
-        b = self.main.backend
-        if not b:
-            return
-        try:
-            for s in b.sessions():
-                self.combo.addItem(s.get("display_name") or s["username"],
-                                   s["username"])
-        except Exception:
-            pass
-
-    def _browse_out_dir(self):
-        d = QFileDialog.getExistingDirectory(self, "选择输出目录", self.out_dir_edit.text())
-        if d:
-            self.out_dir_edit.setText(d)
-
-    def start_export(self):
-        b = self.main.backend
-        talker = self.combo.currentData()
-        if not b or not talker:
-            self.status.setText("后端未就绪或未选择会话")
-            return
-        fmt = self.fmts[self.fmt_group.checkedButton()]
-        name = self.combo.currentText().replace("/", "_")[:60]
-        out_dir = Path(self.out_dir_edit.text())
-        out_dir.mkdir(parents=True, exist_ok=True)
-        self.btn.setEnabled(False)
-        self.progress.setVisible(True)
-        self.progress.setRange(0, 0)
-        self.status.setText("导出中…")
-        self._worker = _ExportWorker(b, talker, name, fmt, out_dir,
-                                     self.media_check.isChecked())
-        self._worker.done.connect(self._done)
-        self._worker.start()
-
-    def _done(self, out_path: str, count: int, extra: str):
-        self.btn.setEnabled(True)
-        self.progress.setVisible(False)
-        if out_path:
-            self.status.setText(f"✅ 已导出 {count} 条消息 {extra}\n→ {out_path}")
-        else:
-            self.status.setText(f"❌ {extra}")
-
     # ---------- 页面生命周期 ----------
 
     def on_show(self):
         self.refresh_pid()
         self.check_keys()
         self.check_image_key()
-        if self.combo.count() == 0:
-            self._fill()
 
     def on_backend_changed(self):
-        self.combo.clear()
-        self._fill()
+        self.check_keys()
+        self.check_image_key()
 
     def on_close(self):
-        if self._worker and self._worker.isRunning():
-            self._worker.terminate()
         if self._key_worker and self._key_worker.isRunning():
-            self._key_worker.terminate()
+            self._key_worker.wait(5000)
