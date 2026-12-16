@@ -35,8 +35,15 @@ def mute_c_stderr():
     except (AttributeError, ValueError, OSError):
         yield
         return
-    sys.stderr.flush()
-    saved = os.dup(fd)
+    if fd < 0:
+        yield
+        return
+    try:
+        sys.stderr.flush()
+        saved = os.dup(fd)
+    except (AttributeError, ValueError, OSError):
+        yield
+        return
     try:
         devnull = os.open(os.devnull, os.O_WRONLY)
         os.dup2(devnull, fd)

@@ -254,8 +254,13 @@ def cmd_status(_args):
 def main():
     if sys.platform == "darwin":
         sys.exit("macOS 请运行 python app.py。main.py 是 Linux / Windows 入口。")
-    # GUI 通过管道拉起子进程时强制行缓冲，避免日志框长时间无输出；
-    # Windows 控制台代码页（如 cp1252）无法输出中文 → 同时强制 UTF-8 容错。
+    # Windows 无控制台（console=False）打包模式下 sys.stdout / sys.stderr 可能为 None，
+    # 兜底重定向到 os.devnull，避免 print()/flush() 抛 AttributeError；
+    # GUI 通过 QProcess 管道拉起子进程时流有效，强制行缓冲与 UTF-8 容错。
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             if sys.platform == "win32":

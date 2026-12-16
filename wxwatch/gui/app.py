@@ -41,6 +41,13 @@ def run():
         chown_to_real_user(*paths)
         atexit.register(chown_to_real_user, *paths)
 
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("wxwatch.app")
+        except Exception:
+            pass
+
     app = QApplication(sys.argv)
     app.setApplicationName("wxwatch")
     app.setApplicationVersion(__version__)

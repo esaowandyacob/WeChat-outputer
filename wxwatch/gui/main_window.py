@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QIcon
+from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QListWidget,
                                QListWidgetItem, QMainWindow, QStackedWidget,
                                QVBoxLayout, QWidget)
@@ -32,9 +32,11 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(980, 660)
         self.setStyleSheet(STYLESHEET)
         icon_base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent.parent))
+        self._icon_file: Path | None = None
         for icon_name in ("wechat_export.png", "wechat_export.ico"):
             icon_file = icon_base / "assets" / icon_name
             if icon_file.is_file():
+                self._icon_file = icon_file
                 self.setWindowIcon(QIcon(str(icon_file)))
                 break
 
@@ -69,9 +71,15 @@ class MainWindow(QMainWindow):
         bl = QHBoxLayout(brand)
         bl.setContentsMargins(16, 4, 14, 12)
         bl.setSpacing(10)
-        logo = QLabel("W", objectName="brandLogo")
-        logo.setFixedSize(34, 34)
+        logo = QLabel(objectName="brandLogo")
+        logo.setFixedSize(36, 36)
         logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        pm = QPixmap(str(self._icon_file)) if self._icon_file else QPixmap()
+        if not pm.isNull():
+            logo.setPixmap(pm.scaled(36, 36, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            logo.setStyleSheet("background: transparent; border: none;")
+        else:
+            logo.setText("W")
         btext = QVBoxLayout()
         btext.setSpacing(2)
         top_brand = QHBoxLayout()

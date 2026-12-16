@@ -13,6 +13,7 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 from pathlib import Path
 
 # 调用方可设置一个目录缓存 wxgf 转码结果。ffmpeg 每张要几十毫秒，重复导出时直接复用。
@@ -148,6 +149,7 @@ def wxgf_to_jpeg(data: bytes) -> bytes | None:
         except OSError:
             pass
     try:
+        extra = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
         completed = subprocess.run(
             [ffmpeg, "-loglevel", "error", "-f", "hevc", "-i", "-", "-frames:v", "1",
              "-f", "image2", "-c:v", "mjpeg", "-q:v", "2", "-"],
@@ -155,6 +157,7 @@ def wxgf_to_jpeg(data: bytes) -> bytes | None:
             capture_output=True,
             timeout=60,
             check=False,
+            **extra,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

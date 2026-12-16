@@ -189,6 +189,9 @@ def test_bubble_message_renders_animated_gif_emoji_and_batch_export_includes_emo
     # BubbleMessage 应使用 QMovie 渲染动图表情
     bubble = BubbleMessage(emoji_msg, show_sender=True)
     assert bubble._movie is not None
+    bubble._movie.stop()
+    bubble.deleteLater()
+    app.processEvents()
 
     # 批量导出勾选媒体时应自动导出表情并嵌入 HTML
     class _EmojiBackend:
