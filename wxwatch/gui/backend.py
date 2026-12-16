@@ -25,11 +25,16 @@ THUMB_CACHE = OUTPUT_DIR / ".thumbcache"
 def cli_invocation(args: list[str]) -> tuple[str, list[str]]:
     """GUI 内调用 CLI 子命令的统一入口（可执行文件, 完整参数）。
 
-    冻结（PyInstaller）时 exe 自身即 CLI：wxwatch.exe extract-keys …"""
+    冻结（PyInstaller）时 exe 自身即 CLI：wxwatch.exe extract-keys …
+    源码运行时优先复用当前启动 GUI 的 Python 解释器（兼容 conda / venv / 系统 Python），
+    不可用时再回退到项目内的 .venv。"""
     if getattr(sys, "frozen", False):
         return sys.executable, list(args)
-    py = (PROJECT / ".venv" / "Scripts" / "python.exe" if sys.platform == "win32"
-          else PROJECT / ".venv" / "bin" / "python")
+    if sys.executable and Path(sys.executable).exists():
+        py = Path(sys.executable)
+    else:
+        py = (PROJECT / ".venv" / "Scripts" / "python.exe" if sys.platform == "win32"
+              else PROJECT / ".venv" / "bin" / "python")
     return str(py), [str(PROJECT / "main.py"), *args]
 
 

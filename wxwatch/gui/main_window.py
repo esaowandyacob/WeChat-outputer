@@ -5,6 +5,7 @@ from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QListWidget,
                                QListWidgetItem, QMainWindow, QStackedWidget,
                                QVBoxLayout, QWidget)
 
+from wxwatch.gui import logbus
 from wxwatch.gui.backend import Backend
 from wxwatch.gui.style import STYLESHEET
 
@@ -22,7 +23,6 @@ class MainWindow(QMainWindow):
             self._backend = Backend()
         except Exception as e:
             self._backend_error = str(e)
-        from wxwatch.gui import logbus
         if self._backend:
             logbus.log(f"后端就绪：{self._backend.db_storage.parent.name}")
         else:
@@ -117,7 +117,12 @@ class MainWindow(QMainWindow):
         self._imgkey_proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self._imgkey_proc.finished.connect(self._on_imgkey_done)
         self._imgkey_proc.start(exe, argv)
-        self._imgkey_proc.waitForStarted(3000)
+        if not self._imgkey_proc.waitForStarted(3000):
+            err = self._imgkey_proc.errorString()
+            self._imgkey_proc = None
+            logbus.log(f"图片密钥自动抓取守护启动失败：{err}")
+            self._update_status()
+            return
         logbus.log("图片密钥自动抓取守护已启动（微信里看图时自动捕获）")
         self._update_status()
 

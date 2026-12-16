@@ -157,23 +157,48 @@ class WizardPage(QWidget):
         self._proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self._proc.readyReadStandardOutput.connect(self._on_output)
         self._proc.finished.connect(self._on_finished)
+        self._proc.errorOccurred.connect(self._on_error)
         self._proc.start(exe, argv)
 
     def _on_output(self):
+        if not self._proc:
+            return
         data = bytes(self._proc.readAllStandardOutput()).decode(errors="replace")
         for line in data.rstrip().splitlines():
             if line:
                 self.log.appendPlainText(line)
 
-    def _on_finished(self, code, _status):
+    def _on_error(self, err):
+        if err != QProcess.ProcessError.FailedToStart:
+            return
+        proc = self._proc
         self._proc = None
-        if code != 0:
+        detail = proc.errorString() if proc else str(err)
+        prog = proc.program() if proc else ""
+        msg = f"[ERR] 无法启动子进程（{prog}）：{detail}"
+        self.log.appendPlainText(msg)
+        from wxwatch.gui import logbus
+        logbus.log(msg)
+        if getattr(self, "_current", "") == "extract-image-key":
+            self.log.appendPlainText(
+                "[i] 图片密钥未提取（不影响使用），可稍后在 设置/密钥 页重试")
+            self._run_next()
+            return
+        self._queue.clear()
+        self._set_busy(False)
+        self.status.setText(f"❌ 无法启动后台进程：{detail}")
+        self.status.setStyleSheet("color:#E64545;")
+
+    def _on_finished(self, code, status):
+        self._proc = None
+        if code != 0 or status != QProcess.ExitStatus.NormalExit:
             if getattr(self, "_current", "") == "extract-image-key":
                 # 图片密钥可选：失败后随时可在 设置页 重试
                 self.log.appendPlainText(
                     "[i] 图片密钥未提取（不影响使用），可稍后在 设置/密钥 页重试")
                 self._run_next()
                 return
+            self._queue.clear()
             self._set_busy(False)
             priv = "以管理员身份运行" if sys.platform == "win32" else "以 root 运行"
             self.status.setText(

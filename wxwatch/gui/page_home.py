@@ -394,9 +394,23 @@ class HomePage(QWidget):
         self.log.appendPlainText(line)
 
     def _on_output(self):
+        if not self._proc:
+            return
         data = bytes(self._proc.readAllStandardOutput()).decode(errors="replace")
         for line in data.rstrip().splitlines():
             self._log(line)
+
+    def _on_error(self, err):
+        if err != QProcess.ProcessError.FailedToStart:
+            return
+        proc = self._proc
+        self._proc = None
+        detail = proc.errorString() if proc else str(err)
+        prog = proc.program() if proc else ""
+        msg = f"[ERR] 无法启动子进程（{prog}）：{detail}"
+        self._log(msg)
+        from wxwatch.gui import logbus
+        logbus.log(msg)
 
     def _on_finished(self, code, _status):
         self._log(f"[退出码 {code}]")
@@ -444,6 +458,7 @@ class HomePage(QWidget):
         self._proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self._proc.readyReadStandardOutput.connect(self._on_output)
         self._proc.finished.connect(self._on_finished)
+        self._proc.errorOccurred.connect(self._on_error)
         self._proc.start(exe, argv)
 
     def check_image_key(self):
