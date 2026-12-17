@@ -13,24 +13,31 @@ class LogPage(QWidget):
         self.main = main
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(24, 20, 24, 20)
+        lay.setContentsMargins(24, 18, 24, 18)
+        lay.setSpacing(12)
 
         card = QFrame(objectName="card")
-        cl = QHBoxLayout(card)
-        cl.setContentsMargins(16, 12, 16, 12)
-        self.count_label = QLabel("")
-        self.count_label.setProperty("muted", True)
-        btn_clear = make_button("清空", "secondary")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(18, 16, 18, 16)
+        cl.setSpacing(12)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(10)
+        hint = QLabel("应用运行期间的关键事件（仅保存在内存中，关闭程序即清除）")
+        hint.setProperty("muted", True)
+        hint.setWordWrap(True)
+        self.count_label = QLabel("0 条", objectName="summaryPill")
+        btn_clear = make_button("清空日志", "secondary")
         btn_clear.clicked.connect(self._clear)
-        cl.addWidget(QLabel("应用运行期间的关键事件（仅保存在内存中，关闭程序即清除）"))
-        cl.addStretch(1)
-        cl.addWidget(self.count_label)
-        cl.addWidget(btn_clear)
-        lay.addWidget(card)
+        bar.addWidget(hint, 1)
+        bar.addWidget(self.count_label)
+        bar.addWidget(btn_clear)
+        cl.addLayout(bar)
 
         self.view = QPlainTextEdit(readOnly=True)
         self.view.setMaximumBlockCount(5000)
-        lay.addWidget(self.view, 1)
+        cl.addWidget(self.view, 1)
+        lay.addWidget(card, 1)
 
         # 构建前已产生的日志直接回填；之后的由信号追加
         if logbus.history():

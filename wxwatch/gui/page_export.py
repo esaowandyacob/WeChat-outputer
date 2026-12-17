@@ -557,6 +557,7 @@ class ExportPage(QWidget):
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(38)
         self.table.setShowGrid(False)
+        self.table.setWordWrap(False)
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -567,10 +568,10 @@ class ExportPage(QWidget):
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
         hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        self.table.setColumnWidth(0, 200)
-        self.table.setColumnWidth(1, 60)
-        self.table.setColumnWidth(2, 82)
-        self.table.setColumnWidth(3, 184)
+        self.table.setColumnWidth(0, 210)
+        self.table.setColumnWidth(1, 58)
+        self.table.setColumnWidth(2, 78)
+        self.table.setColumnWidth(3, 204)
         self.table.itemChanged.connect(self._on_item_changed)
         self.table.cellDoubleClicked.connect(self._on_row_double_clicked)
         cl.addWidget(self.table, 1)
@@ -671,6 +672,8 @@ class ExportPage(QWidget):
         out_row.addWidget(out_lbl)
         default_dir = Path.home() / "Desktop" / "WeChatExport"
         self.out_dir_edit = QLineEdit(str(default_dir))
+        self.out_dir_edit.setToolTip(str(default_dir))
+        self.out_dir_edit.setCursorPosition(0)
         self.out_dir_edit.setMinimumWidth(180)
         btn_browse = make_button("浏览…", "secondary")
         btn_browse.clicked.connect(self._browse_out_dir)
@@ -902,6 +905,8 @@ class ExportPage(QWidget):
         d = QFileDialog.getExistingDirectory(self, "选择输出目录", self.out_dir_edit.text())
         if d:
             self.out_dir_edit.setText(d)
+            self.out_dir_edit.setToolTip(d)
+            self.out_dir_edit.setCursorPosition(0)
 
     def _open_out_dir(self):
         p = Path(self.out_dir_edit.text().strip())

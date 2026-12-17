@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -604,6 +605,8 @@ class WeChatExportApp(tk.Tk):
         self.refresh_status()
         if start_hidden:
             self.withdraw()
+        else:
+            self.after(1500, self._check_updates_async)
 
     # 设置 Tk 控件字体和 Treeview 样式。
     def _build_style(self) -> None:
@@ -659,6 +662,8 @@ class WeChatExportApp(tk.Tk):
     # 创建统一的页面容器和标题栏。
     def _build_shell(self) -> None:
         self._wrap_labels: list[tk.Label] = []
+        self._row_wrap_labels: list[tuple[tk.Label, bool]] = []
+        self._update_url: str | None = None
         self.header = tk.Frame(self, bg=SURFACE, height=52)
         self.header.pack(fill="x")
         self.header.pack_propagate(False)
@@ -668,7 +673,20 @@ class WeChatExportApp(tk.Tk):
             bg=SURFACE,
             fg=INK,
             font=(UI_FONT, 15),
-        ).pack(side="left", padx=28)
+        ).pack(side="left", padx=(28, 12))
+        self._update_badge = tk.Label(
+            self.header,
+            text="",
+            bg="#FFFBEB",
+            fg="#B45309",
+            font=(UI_FONT, 11),
+            padx=10,
+            pady=3,
+            cursor="hand2",
+            highlightthickness=1,
+            highlightbackground="#FDE68A",
+        )
+        self._update_badge.bind("<Button-1>", self._open_update_url)
         self.refresh_button = IconButton(self.header, self.refresh_status)
         self.refresh_button.pack(side="right", padx=(8, 24))
         self._step_labels: list[tk.Label] = []
@@ -683,6 +701,31 @@ class WeChatExportApp(tk.Tk):
         self.body.bind("<Configure>", self._sync_wrap)
         self.step_frames: list[tk.Frame] = []
 
+    def _check_updates_async(self) -> None:
+        def _worker() -> None:
+            try:
+                from wxwatch.updater import check_for_updates
+
+                info = check_for_updates()
+            except Exception:
+                info = None
+            if info is not None and info.has_update:
+                self._post_ui(lambda: self._show_update_badge(info.latest_version, info.html_url))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _show_update_badge(self, latest_version: str, url: str) -> None:
+        self._update_url = url
+        with contextlib.suppress(tk.TclError):
+            self._update_badge.configure(text=f"发现新版 v{latest_version} · 点击下载")
+            if not self._update_badge.winfo_ismapped():
+                self._update_badge.pack(side="left", padx=(4, 0))
+
+    def _open_update_url(self, _event: tk.Event[tk.Misc] | None = None) -> None:
+        if self._update_url:
+            with contextlib.suppress(Exception):
+                webbrowser.open(self._update_url)
+
     def _track_wrap(self, label: tk.Label) -> tk.Label:
         label.configure(wraplength=760)
         self._wrap_labels.append(label)
@@ -693,6 +736,10 @@ class WeChatExportApp(tk.Tk):
         for label in self._wrap_labels:
             with contextlib.suppress(tk.TclError):
                 label.configure(wraplength=width)
+        for label, has_button in self._row_wrap_labels:
+            row_wrap = max(240, width - (230 if has_button else 88))
+            with contextlib.suppress(tk.TclError):
+                label.configure(wraplength=row_wrap)
 
     def _set_status(self, variable: tk.StringVar, mark: Mark, kind: str, text: str) -> None:
         variable.set(text)
@@ -868,10 +915,12 @@ class WeChatExportApp(tk.Tk):
         mark = Mark(row, "idle", background=SURFACE)
         mark.pack(side="left")
         row.mark = mark
-        tk.Label(
+        msg_label = tk.Label(
             row, textvariable=variable, bg=SURFACE, fg=INK, font=(UI_FONT, 13),
-            justify="left", anchor="w", wraplength=640,
-        ).pack(side="left", padx=(10, 12), fill="x", expand=True)
+            justify="left", anchor="w", wraplength=580,
+        )
+        msg_label.pack(side="left", padx=(10, 12), fill="x", expand=True)
+        self._row_wrap_labels.append((msg_label, bool(button_text)))
         tk.Label(row, textvariable=detail_variable, bg=SURFACE, fg=MUTED, font=(UI_FONT, 12)).pack(side="left", padx=(12, 0))
         if button_text:
             button = _primary_button(row, button_text, command) if primary else _ghost_button(row, button_text, command)

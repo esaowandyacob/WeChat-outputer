@@ -139,8 +139,7 @@ def test_macos_emoticon_index_includes_store_captions_and_extern_url(tmp_path: P
     assert entry["pack_name"] == "开心猫"
 
     # classify_message 在带可解码 desc 时展示友好文案，空内容保持 [表情]
-    assert classify_message(47, 0, "", {}) == ("emoji", "[表情]")
+    assert classify_message(47, "", {})[0] == "[表情]"
     xml = '<msg><emoji md5="' + "a" * 32 + '" desc="CgV6aF9jbhIG5pS25Yiw" /></msg>'
-    kind, text = classify_message(47, 0, xml, {})
-    assert kind == "emoji"
+    text = classify_message(47, xml, {})[0]
     assert "收到" in text

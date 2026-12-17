@@ -1210,7 +1210,18 @@ def classify_message(
 ) -> tuple[str, str | None, str | None, str | None, str | None]:
     lowered = content.casefold()
     if "<emoji" in lowered or message_type in {47, 8_000_000} or "[表情]" in content:
-        return "[表情]", None, None, None, None
+        label = "[表情]"
+        if "<emoji" in lowered:
+            try:
+                from wxwatch.emoji import decode_emoji_desc, parse_emoji_attrs
+
+                attrs = parse_emoji_attrs(content)
+                desc = decode_emoji_desc(attrs.get("desc", ""))
+                if desc:
+                    label = f"[表情: {desc}]"
+            except Exception:
+                pass
+        return label, None, None, None, None
     link_url = xml_values.get("url") or None
     link_title = xml_values.get("title") or None
     link_description = xml_values.get("description") or None
@@ -2184,25 +2195,105 @@ def _cached_media_by_stem(account_root: Path) -> dict[str, Path]:
         return index
 
 
-# 读取 emoticon.db 的收藏表情表：md5 -> 下载地址。商店表情只有本地加密包，没有地址。
+# 读取 emoticon.db 的收藏表情表与商店表情文案/包名表：md5 -> 下载地址与名称。
+def _table_columns(database: DatabaseBackend, table: str) -> set[str]:
+    try:
+        rows = database.query(f'PRAGMA table_info("{table}")')
+    except Exception:
+        return set()
+    cols: set[str] = set()
+    for row in rows:
+        name = text_value(row_value(row, "name"))
+        if name:
+            cols.add(name)
+    return cols
+
+
 def load_emoticon_index(backends: Iterable[DatabaseBackend]) -> dict[str, dict[str, str]]:
     index: dict[str, dict[str, str]] = {}
+    pack_names: dict[str, str] = {}
+    lang_prio = {"zh_cn": 0, "zh-cn": 0, "zh_hans": 0, "zh_tw": 1, "zh_hk": 1, "default": 2, "en": 3}
+    cap_prio: dict[str, int] = {}
     for database in backends:
-        if "kNonStoreEmoticonTable" not in table_names(database):
-            continue
-        try:
-            rows = database.query("SELECT md5, cdn_url, encrypt_url, aes_key FROM kNonStoreEmoticonTable")
-        except DatabaseQueryError:
-            continue
-        for row in rows:
-            md5_hex = text_value(row_value(row, "md5")).casefold()
-            if not re.fullmatch(r"[0-9a-f]{32}", md5_hex):
-                continue
-            index[md5_hex] = {
-                "cdnurl": text_value(row_value(row, "cdn_url")),
-                "encrypturl": text_value(row_value(row, "encrypt_url")),
-                "aeskey": text_value(row_value(row, "aes_key")),
-            }
+        tables = set(table_names(database))
+        if "kNonStoreEmoticonTable" in tables:
+            cols = _table_columns(database, "kNonStoreEmoticonTable")
+            wanted = [c for c in ("md5", "cdn_url", "encrypt_url", "extern_url", "thumb_url", "aes_key", "product_id", "caption") if not cols or c in cols]
+            rows = []
+            if wanted and "md5" in wanted:
+                try:
+                    rows = database.query(f"SELECT {', '.join(wanted)} FROM kNonStoreEmoticonTable")
+                except Exception:
+                    try:
+                        rows = database.query(
+                            "SELECT md5, cdn_url, encrypt_url, aes_key FROM kNonStoreEmoticonTable"
+                        )
+                    except Exception:
+                        rows = []
+            for row in rows:
+                md5_hex = text_value(row_value(row, "md5")).casefold()
+                if not re.fullmatch(r"[0-9a-f]{32}", md5_hex):
+                    continue
+                entry = index.setdefault(md5_hex, {})
+                for dst, src in (
+                    ("cdnurl", "cdn_url"),
+                    ("encrypturl", "encrypt_url"),
+                    ("externurl", "extern_url"),
+                    ("thumburl", "thumb_url"),
+                    ("aeskey", "aes_key"),
+                    ("productid", "product_id"),
+                ):
+                    val = text_value(row_value(row, src))
+                    if val and not entry.get(dst):
+                        entry[dst] = val
+                cap = text_value(row_value(row, "caption"))
+                if cap and not entry.get("caption"):
+                    entry["caption"] = cap
+                    entry["desc"] = cap
+        if "kStoreEmoticonPackageTable" in tables:
+            cols = _table_columns(database, "kStoreEmoticonPackageTable")
+            pid_col = "package_id_" if "package_id_" in cols else "product_id"
+            name_col = "package_name_" if "package_name_" in cols else "name"
+            try:
+                for row in database.query(f"SELECT {pid_col}, {name_col} FROM kStoreEmoticonPackageTable"):
+                    pid = text_value(row_value(row, pid_col))
+                    name = text_value(row_value(row, name_col))
+                    if pid and name:
+                        pack_names[pid] = name
+            except Exception:
+                pass
+        if "kStoreEmoticonCaptionsTable" in tables:
+            cols = _table_columns(database, "kStoreEmoticonCaptionsTable")
+            md5_col = "md5_" if "md5_" in cols else "md5"
+            lang_col = "language_" if "language_" in cols else ("language" if "language" in cols else "lang")
+            cap_col = "caption_" if "caption_" in cols else "caption"
+            pid_col = "package_id_" if "package_id_" in cols else "product_id"
+            try:
+                rows = database.query(
+                    f"SELECT {md5_col}, {lang_col}, {cap_col}, {pid_col} FROM kStoreEmoticonCaptionsTable"
+                )
+            except Exception:
+                rows = []
+            for row in rows:
+                md5_hex = text_value(row_value(row, md5_col)).casefold()
+                if not re.fullmatch(r"[0-9a-f]{32}", md5_hex):
+                    continue
+                caption = text_value(row_value(row, cap_col))
+                lang = text_value(row_value(row, lang_col)).casefold()
+                pid = text_value(row_value(row, pid_col))
+                entry = index.setdefault(md5_hex, {})
+                if pid and not entry.get("productid"):
+                    entry["productid"] = pid
+                prio = lang_prio.get(lang, 5)
+                if caption and prio < cap_prio.get(md5_hex, 99):
+                    cap_prio[md5_hex] = prio
+                    entry["caption"] = caption
+                    entry["desc"] = caption
+    if pack_names:
+        for entry in index.values():
+            pid = entry.get("productid")
+            if pid and pid in pack_names and not entry.get("pack_name"):
+                entry["pack_name"] = pack_names[pid]
     return index
 
 
@@ -2251,9 +2342,13 @@ def fetch_emoji(content: str, md5_hex: str, fallback: Mapping[str, str] | None =
 
     data: bytes | None = None
     aes_key = attrs.get("aeskey", "")
-    sources = [(attrs.get("cdnurl", ""), None)]
-    if re.fullmatch(r"[0-9a-fA-F]{32}", aes_key):
-        sources.append((attrs.get("encrypturl", ""), bytes.fromhex(aes_key)))
+    aes_bytes = bytes.fromhex(aes_key) if re.fullmatch(r"[0-9a-fA-F]{32}", aes_key) else None
+    sources: list[tuple[str, bytes | None]] = [(attrs.get("cdnurl", ""), None)]
+    if aes_bytes is not None:
+        sources.append((attrs.get("encrypturl", ""), aes_bytes))
+        sources.append((attrs.get("externurl", ""), aes_bytes))
+    sources.append((attrs.get("externurl", ""), None))
+    sources.append((attrs.get("thumburl", ""), None))
     for url, key in sources:
         if not url or not _emoji_url_allowed(url):
             continue

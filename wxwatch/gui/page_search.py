@@ -63,40 +63,62 @@ class SearchPage(QWidget):
         self._worker: _SearchWorker | None = None
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(24, 20, 24, 20)
+        lay.setContentsMargins(24, 18, 24, 18)
+        lay.setSpacing(14)
 
-        # 过滤卡片
+        # 过滤卡片（两行布局，长群名/窄屏不挤压不截断）
         card = QFrame(objectName="card")
-        cl = QHBoxLayout(card)
-        cl.setContentsMargins(16, 12, 16, 12)
-        self.kw_edit = QLineEdit(placeholderText="关键词（留空 = 浏览最近消息）…")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(16, 14, 16, 14)
+        cl.setSpacing(10)
+
+        row1 = QHBoxLayout()
+        row1.setSpacing(8)
+        self.kw_edit = QLineEdit(placeholderText="关键词（留空 = 按条件浏览最近消息）…")
         self.kw_edit.setClearButtonEnabled(True)
         self.kw_edit.returnPressed.connect(self.start_search)
-        self.chat_combo = QComboBox()
-        self.chat_combo.setMinimumWidth(200)
-        self.type_combo = QComboBox()
-        for t in _TYPES:
-            self.type_combo.addItem(_TYPE_NAMES[t], None if t == "全部" else t)
         self.btn = QPushButton("搜索")
         self.btn.clicked.connect(self.start_search)
-        self.btn_cancel = make_button("停止", "secondary")
+        self.btn_cancel = make_button("停止", "danger")
         self.btn_cancel.setVisible(False)
         self.btn_cancel.clicked.connect(self._cancel)
-        cl.addWidget(self.kw_edit, 2)
-        cl.addWidget(QLabel("会话"))
-        cl.addWidget(self.chat_combo, 1)
-        cl.addWidget(QLabel("类型"))
-        cl.addWidget(self.type_combo)
-        cl.addWidget(self.btn)
-        cl.addWidget(self.btn_cancel)
+        row1.addWidget(self.kw_edit, 1)
+        row1.addWidget(self.btn)
+        row1.addWidget(self.btn_cancel)
+        cl.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(10)
+        lbl_chat = QLabel("会话")
+        lbl_chat.setProperty("muted", True)
+        self.chat_combo = QComboBox()
+        self.chat_combo.setMinimumWidth(180)
+        self.chat_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.chat_combo.setMinimumContentsLength(10)
+        lbl_type = QLabel("类型")
+        lbl_type.setProperty("muted", True)
+        self.type_combo = QComboBox()
+        self.type_combo.setMinimumWidth(116)
+        for t in _TYPES:
+            self.type_combo.addItem(_TYPE_NAMES[t], None if t == "全部" else t)
+        row2.addWidget(lbl_chat)
+        row2.addWidget(self.chat_combo, 1)
+        row2.addSpacing(4)
+        row2.addWidget(lbl_type)
+        row2.addWidget(self.type_combo)
+        cl.addLayout(row2)
+
+        self.status = QLabel("输入关键词搜索，或留空关键词 + 选类型（如「图片」「表情」）浏览最近内容")
+        self.status.setProperty("muted", True)
+        self.status.setWordWrap(True)
+        cl.addWidget(self.status)
         lay.addWidget(card)
 
-        self.status = QLabel("输入关键词搜索，或留空关键词 + 选类型（如「图片」）浏览最近内容")
-        self.status.setProperty("muted", True)
-        lay.addWidget(self.status)
-
         self.table = make_table(["时间", "会话", "发言人", "类型", "内容"])
-        self.table.setColumnWidth(3, 70)
+        self.table.setColumnWidth(3, 76)
+        self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
         lay.addWidget(self.table, 1)
 
     def on_show(self):

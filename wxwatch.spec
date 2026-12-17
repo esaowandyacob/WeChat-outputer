@@ -13,6 +13,10 @@ for _asset in ('wechat_export.png', 'wechat_export.ico'):
     _p = _ROOT / 'assets' / _asset
     if _p.is_file():
         _datas.append((str(_p), 'assets'))
+_icons_dir = _ROOT / 'assets' / 'icons'
+if _icons_dir.is_dir():
+    for _icon_svg in sorted(_icons_dir.glob('*.svg')):
+        _datas.append((str(_icon_svg), 'assets/icons'))
 
 _binaries = []
 _hiddenimports = [
@@ -26,6 +30,7 @@ _hiddenimports = [
     'wxwatch.keyscan_win',
     'wxwatch.mediacollect',
     'wxwatch.parser',
+    'wxwatch.updater',
     'wxwatch.watcher',
     'wxwatch.gui',
     'wxwatch.gui.app',

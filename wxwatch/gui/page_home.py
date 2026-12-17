@@ -272,7 +272,10 @@ class HomePage(QWidget):
     def refresh_dir(self):
         p = detect_db_storage()
         if p:
-            self.dir_edit.setText(str(p))
+            text = str(p)
+            self.dir_edit.setText(text)
+            self.dir_edit.setToolTip(text)
+            self.dir_edit.setCursorPosition(0)
 
     def _browse_db_dir(self):
         d = QFileDialog.getExistingDirectory(
@@ -282,6 +285,8 @@ class HomePage(QWidget):
         )
         if d:
             self.dir_edit.setText(d)
+            self.dir_edit.setToolTip(d)
+            self.dir_edit.setCursorPosition(0)
             self.check_keys()
 
     def check_keys(self):
