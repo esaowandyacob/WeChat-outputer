@@ -139,6 +139,31 @@ def decode_emoji_desc(raw: str | None) -> str:
                     break
             if best_text:
                 return best_text
+            # 兼容单条扁平结构：tag 1 = lang, tag 2 = caption
+            lang = ""
+            val = ""
+            sp = 0
+            while sp < len(data):
+                st = _read_varint(data, sp)
+                if not st:
+                    break
+                stag, sp = st
+                if (stag & 0x07) != 2:
+                    break
+                sln_res = _read_varint(data, sp)
+                if not sln_res:
+                    break
+                sln, sp = sln_res
+                if sp + sln > len(data):
+                    break
+                sval = data[sp:sp + sln].decode("utf-8", errors="ignore").strip()
+                sp += sln
+                if (stag >> 3) == 1:
+                    lang = sval
+                elif (stag >> 3) == 2:
+                    val = sval
+            if val and lang:
+                return val
             # 确认为无中文文案的 protobuf 串时丢弃，不把 base64 乱码暴露给用户
             return ""
     return s

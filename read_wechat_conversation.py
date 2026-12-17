@@ -1213,10 +1213,10 @@ def classify_message(
         label = "[表情]"
         if "<emoji" in lowered:
             try:
-                from wxwatch.emoji import decode_emoji_desc, parse_emoji_attrs
+                from wxwatch.emoji import parse_emoji_xml
 
-                attrs = parse_emoji_attrs(content)
-                desc = decode_emoji_desc(attrs.get("desc", ""))
+                attrs = parse_emoji_xml(content)
+                desc = attrs.get("desc", "")
                 if desc:
                     label = f"[表情: {desc}]"
             except Exception:
@@ -2235,6 +2235,8 @@ def load_emoticon_index(backends: Iterable[DatabaseBackend]) -> dict[str, dict[s
                 if not re.fullmatch(r"[0-9a-f]{32}", md5_hex):
                     continue
                 entry = index.setdefault(md5_hex, {})
+                for base_key in ("cdnurl", "encrypturl", "aeskey"):
+                    entry.setdefault(base_key, "")
                 for dst, src in (
                     ("cdnurl", "cdn_url"),
                     ("encrypturl", "encrypt_url"),

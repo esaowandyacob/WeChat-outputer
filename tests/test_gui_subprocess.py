@@ -99,6 +99,9 @@ def test_wizard_page_recovers_on_qprocess_failed_to_start(monkeypatch, tmp_path:
     assert not page.bar.isVisible()
     assert "无法启动" in page.status.text()
     assert "[ERR] 无法启动子进程" in page.log.toPlainText()
+    page.close()
+    page.deleteLater()
+    app.processEvents()
 
 
 def test_home_page_recovers_on_qprocess_failed_to_start(monkeypatch, tmp_path: Path) -> None:
@@ -132,3 +135,7 @@ def test_home_page_recovers_on_qprocess_failed_to_start(monkeypatch, tmp_path: P
 
     assert page._proc is None
     assert "[ERR] 无法启动子进程" in page.log.toPlainText()
+    page.on_close()
+    page.close()
+    page.deleteLater()
+    app.processEvents()

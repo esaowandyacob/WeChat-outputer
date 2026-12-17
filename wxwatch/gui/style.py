@@ -164,6 +164,8 @@ QPushButton#sideUpdateBtn[hasUpdate="true"]:hover {{
   border: 1px solid #BFEFD3;
   border-radius: 14px;
   padding: 0 12px;
+  min-height: 26px;
+  max-height: 26px;
   font-size: 12px;
   font-weight: 600;
 }}
@@ -178,9 +180,10 @@ QPushButton#updatePill {{
   border: 1px solid #FDE68A;
   border-radius: 14px;
   padding: 0 12px;
+  min-height: 26px;
+  max-height: 26px;
   font-size: 12px;
   font-weight: 600;
-  min-height: 0px;
 }}
 QPushButton#updatePill:hover {{
   background: #FEF3C7;

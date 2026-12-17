@@ -25,6 +25,8 @@ from wxwatch.gui.backend import KEYS_FILE, PROJECT, cli_invocation
 from wxwatch.gui.privilege import extract_keys_gui, find_wechat_pid_safe
 from wxwatch.gui.widgets import make_button
 
+detect_wechat_pid = find_wechat_pid_safe
+
 
 def detect_db_storage() -> Path | None:
     """自动检测当前账号的 db_storage（macOS 容器目录与 Windows 配置目录都认）。"""
@@ -261,7 +263,7 @@ class HomePage(QWidget):
     # ---------- 检测 ----------
 
     def refresh_pid(self):
-        pid = find_wechat_pid_safe()
+        pid = detect_wechat_pid()
         if pid:
             _set_label_state(self.pid_label, f"运行中（PID {pid}）", "ok")
             self.pid_sub.setText("微信 4.x 客户端在线，可随时提取最新密钥")
