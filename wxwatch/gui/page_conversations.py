@@ -33,6 +33,31 @@ _ROLE_USERNAME = Qt.ItemDataRole.UserRole
 _ROLE_SESSION = Qt.ItemDataRole.UserRole + 1
 
 
+class _ElideLabel(QLabel):
+    """单行自动省略号标题标签：窄窗口下避免硬裁切，悬浮显示完整文本。"""
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(text, parent)
+        self._full_text = text
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+    def setText(self, text: str) -> None:
+        self._full_text = text or ""
+        self.setToolTip(self._full_text)
+        self._apply_elide()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply_elide()
+
+    def _apply_elide(self) -> None:
+        avail = max(40, self.contentsRect().width())
+        elided = QFontMetrics(self.font()).elidedText(
+            self._full_text, Qt.TextElideMode.ElideRight, avail
+        )
+        super().setText(elided)
+
+
 class _SessionItemDelegate(QStyledItemDelegate):
     """自绘会话行：像素级对齐真实头像、标题、时间、摘要与群徽章，彻底消除错位与裁切。"""
 
@@ -395,9 +420,8 @@ class ConversationsPage(QWidget):
         rl.setSpacing(10)
         top = QHBoxLayout()
         top.setSpacing(8)
-        self.chat_title = QLabel("选择左侧会话查看消息")
+        self.chat_title = _ElideLabel("选择左侧会话查看消息")
         self.chat_title.setStyleSheet("font-size:15px; font-weight:700;")
-        self.chat_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.btn_more = make_button("加载更早", "secondary")
         self.btn_more.setVisible(False)
         self.btn_more.clicked.connect(self._load_more)

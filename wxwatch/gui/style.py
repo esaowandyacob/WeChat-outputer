@@ -315,6 +315,22 @@ QTableWidget::item:selected, QListWidget::item:selected {{
   background: {ACCENT_SOFT};
   color: {TEXT};
 }}
+QListWidget#sessionList {{
+  border: 1px solid {BORDER};
+  border-radius: 10px;
+  background: {CARD};
+  outline: 0;
+  padding: 4px 2px;
+}}
+QListWidget#sessionList::item {{
+  border: none;
+  padding: 0px;
+  margin: 0px;
+  background: transparent;
+}}
+QListWidget#sessionList::item:selected, QListWidget#sessionList::item:hover {{
+  background: transparent;
+}}
 QHeaderView::section {{
   background: #F8FAFC;
   border: none;

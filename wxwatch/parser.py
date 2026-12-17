@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import threading
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
@@ -98,6 +99,9 @@ class Parser:
         # 自己的 username：目录名 wxid_xxx_ab12 → wxid_xxx
         self.self_username = self.root.name.rsplit("_", 1)[0]
         self._contacts: dict[str, dict] | None = None
+        self._contacts_lock = threading.Lock()
+        self._chatroom_members: dict[str, list[str]] = {}
+        self._session_titles: dict[str, str] = {}
         self._msg_tables: list[tuple[str, str, str]] | None = None
         self._name2id: dict[str, dict[int, str]] = {}  # db_rel -> {rowid: username}
         self._emoticon_index: dict[str, dict[str, str]] | None = None
@@ -116,47 +120,181 @@ class Parser:
     def contacts(self) -> dict[str, dict]:
         if self._contacts is not None:
             return self._contacts
-        out: dict[str, dict] = {}
-        try:
-            conn = self.dec.connect("contact/contact.db")
-        except Exception as e:
-            print(f"  [WARN] 打开 contact.db 失败: {e}")
-            self._contacts = out
-            return out
-        try:
-            with mute_c_stderr():
-                cols = [r[1] for r in conn.execute('PRAGMA table_info("contact")')]
-                for row in conn.execute("SELECT * FROM contact"):
-                    rec = dict(zip(cols, row))
-                    username = rec.get("username")
-                    if not username:
-                        continue
-                    out[username] = {
-                        "username": username,
-                        "nickname": rec.get("nick_name"),
-                        "remark": rec.get("remark"),
-                        "alias": rec.get("alias"),
-                        "is_group": str(username).endswith("@chatroom"),
+        with self._contacts_lock:
+            if self._contacts is not None:
+                return self._contacts
+            out: dict[str, dict] = {}
+            members_map: dict[str, list[str]] = {}
+            try:
+                conn = self.dec.connect("contact/contact.db")
+            except Exception as e:
+                print(f"  [WARN] 打开 contact.db 失败: {e}")
+                # 绝不把瞬时锁冲突/读取失败的空字典写回 self._contacts，避免后续会话全部退化为原始 ID
+                return out
+            try:
+                with mute_c_stderr():
+                    tbls = {
+                        r[0]
+                        for r in conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table'"
+                        )
                     }
-        finally:
-            conn.close()
-        self._contacts = out
-        return out
+                    if "contact" in tbls:
+                        cols = [r[1] for r in conn.execute('PRAGMA table_info("contact")')]
+                        for row in conn.execute("SELECT * FROM contact"):
+                            rec = dict(zip(cols, row))
+                            username = rec.get("username")
+                            if not username:
+                                continue
+                            out[username] = {
+                                "username": username,
+                                "nickname": rec.get("nick_name"),
+                                "remark": rec.get("remark"),
+                                "alias": rec.get("alias"),
+                                "small_head_url": rec.get("small_head_url") or "",
+                                "big_head_url": rec.get("big_head_url") or "",
+                                "is_group": str(username).endswith("@chatroom"),
+                            }
+                    # 补充读取 stranger（非好友群成员/临时会话）与 openim_contact（企业微信联系人）
+                    for extra_tbl, nick_col in (
+                        ("stranger", "nick_name"),
+                        ("openim_contact", "nickname"),
+                    ):
+                        if extra_tbl not in tbls:
+                            continue
+                        try:
+                            ecols = [
+                                r[1]
+                                for r in conn.execute(f'PRAGMA table_info("{extra_tbl}")')
+                            ]
+                            for row in conn.execute(f'SELECT * FROM "{extra_tbl}"'):
+                                rec = dict(zip(ecols, row))
+                                username = rec.get("username")
+                                if not username or username in out:
+                                    continue
+                                out[username] = {
+                                    "username": username,
+                                    "nickname": (
+                                        rec.get(nick_col)
+                                        or rec.get("nick_name")
+                                        or rec.get("nickname")
+                                    ),
+                                    "remark": rec.get("remark"),
+                                    "alias": rec.get("alias"),
+                                    "small_head_url": rec.get("small_head_url") or "",
+                                    "big_head_url": rec.get("big_head_url") or "",
+                                    "is_group": str(username).endswith("@chatroom"),
+                                }
+                        except Exception:
+                            pass
+                    # 读取群成员关系（用于未命名群聊拼装可读群名 & 群聊拼图头像）
+                    if {"chat_room", "chatroom_member", "name2id"} <= tbls:
+                        try:
+                            n2i = {
+                                r[0]: r[1]
+                                for r in conn.execute(
+                                    'SELECT rowid, username FROM "name2id"'
+                                )
+                            }
+                            room_id_map = {
+                                r[0]: r[1]
+                                for r in conn.execute(
+                                    'SELECT id, username FROM "chat_room"'
+                                )
+                            }
+                            for room_id, member_id in conn.execute(
+                                'SELECT room_id, member_id FROM "chatroom_member"'
+                            ):
+                                room_u = room_id_map.get(room_id)
+                                mem_u = n2i.get(member_id)
+                                if room_u and mem_u:
+                                    members_map.setdefault(room_u, []).append(mem_u)
+                        except Exception:
+                            pass
+            except Exception as e:
+                print(f"  [WARN] 读取 contact.db 失败: {e}")
+                return out
+            finally:
+                conn.close()
+            if out:
+                self._contacts = out
+                self._chatroom_members = members_map
+            return out
+
+    def chatroom_members(self, room_username: str) -> list[str]:
+        """返回群聊成员 username 列表（用于未命名群名与群聊 2×2 拼图头像）。"""
+        if not room_username:
+            return []
+        self.contacts()
+        return list(self._chatroom_members.get(room_username, []))
+
+    def _unnamed_group_title(self, room_username: str) -> str | None:
+        """未命名群聊按微信习惯用前几位群成员名字拼出可读群名。"""
+        members = self._chatroom_members.get(room_username)
+        if not members:
+            return None
+        names: list[str] = []
+        # 优先显示其他成员；若只剩自己再兜底
+        ordered = [m for m in members if m != self.self_username] + [
+            m for m in members if m == self.self_username
+        ]
+        contacts = self._contacts or {}
+        for m in ordered:
+            c = contacts.get(m)
+            label = (c.get("remark") or c.get("nickname")) if c else None
+            if label and label not in names:
+                names.append(label)
+            if len(names) >= 3:
+                break
+        if not names:
+            return None
+        suffix = f"等{len(members)}人" if len(members) > len(names) else ""
+        return "、".join(names) + suffix
 
     def sessions(self) -> list[dict]:
         conn = self.dec.connect("session/session.db")
         sessions: list[dict] = []
         try:
             with mute_c_stderr():
+                # 提前加载 SessionNoContactInfoTable（无联系人记录的会话标题兜底）
+                tbls = {
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                if "SessionNoContactInfoTable" in tbls:
+                    try:
+                        scols = [
+                            r[1]
+                            for r in conn.execute(
+                                'PRAGMA table_info("SessionNoContactInfoTable")'
+                            )
+                        ]
+                        if "username" in scols and "session_title" in scols:
+                            for u, title in conn.execute(
+                                'SELECT username, session_title FROM "SessionNoContactInfoTable"'
+                            ):
+                                if u and title:
+                                    self._session_titles[str(u)] = str(title)
+                    except Exception:
+                        pass
                 cols = [r[1] for r in conn.execute('PRAGMA table_info("SessionTable")')]
                 for row in conn.execute("SELECT * FROM SessionTable"):
                     rec = dict(zip(cols, row))
                     username = rec.get("username")
                     if not username:
                         continue
+                    disp = self.display_name(username)
+                    # 单聊在 contact/SessionNoContactInfoTable 都缺失时，兜底用最近发送人显示名
+                    if disp == username and not str(username).endswith("@chatroom"):
+                        last_sender = rec.get("last_msg_sender")
+                        last_sname = rec.get("last_sender_display_name")
+                        if last_sname and (not last_sender or last_sender == username):
+                            disp = str(last_sname)
                     sessions.append({
                         "username": username,
-                        "display_name": self.display_name(username),
+                        "display_name": disp,
                         "type": "group" if username.endswith("@chatroom") else "single",
                         "unread_count": rec.get("unread_count"),
                         "is_hidden": rec.get("is_hidden"),
@@ -176,7 +314,15 @@ class Parser:
             return None
         c = self.contacts().get(username)
         if c:
-            return c.get("remark") or c.get("nickname") or username
+            name = c.get("remark") or c.get("nickname")
+            if name:
+                return name
+        if username in self._session_titles:
+            return self._session_titles[username]
+        if str(username).endswith("@chatroom"):
+            group_name = self._unnamed_group_title(username)
+            if group_name:
+                return group_name
         return username
 
     # ---------- 消息表发现 ----------

@@ -5,8 +5,10 @@ from __future__ import annotations
 import io
 import os
 import sqlite3
+import struct
 import sys
 import threading
+import zlib
 from pathlib import Path
 
 import pytest
@@ -23,12 +25,18 @@ from wxwatch.avatar import (  # noqa: E402
 from wxwatch.decryptor import Decryptor  # noqa: E402
 from wxwatch.parser import Parser  # noqa: E402
 
-# 最小合法 1x1 PNG 字节
-_TINY_PNG = (
-    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
-    b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
-    b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
-)
+def _make_png(r: int = 7, g: int = 193, b: int = 96) -> bytes:
+    """动态生成最小合法 1x1 RGB PNG（带正确 CRC），确保 libpng / Qt 可解码。"""
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes([0, r, g, b]))
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+
+_TINY_PNG = _make_png()
 
 
 class _FakeDecryptor:
