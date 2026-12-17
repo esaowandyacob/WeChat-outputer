@@ -1,12 +1,251 @@
-"""会话页：左侧会话列表（可过滤），右侧聊天气泡视图。"""
+"""会话页：左侧会话列表（真实头像 + 自绘零错位行 + 实时搜索），右侧聊天气泡视图。"""
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-                               QListWidgetItem, QPushButton, QSizePolicy, QSplitter,
-                               QVBoxLayout, QWidget, QScrollArea)
+from __future__ import annotations
 
-from wxwatch.gui.backend import fmt_ts, msg_preview
-from wxwatch.gui.widgets import Avatar, BubbleMessage, make_button
+from PySide6.QtCore import QRect, QRectF, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPixmap
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QScrollArea,
+    QSizePolicy,
+    QSplitter,
+    QStyle,
+    QStyledItemDelegate,
+    QVBoxLayout,
+    QWidget,
+)
+
+from wxwatch.gui.backend import msg_preview
+from wxwatch.gui.widgets import (
+    BubbleMessage,
+    make_button,
+    render_group_collage_avatar,
+    render_monogram_avatar,
+    render_rounded_avatar,
+)
+
+_ROLE_USERNAME = Qt.ItemDataRole.UserRole
+_ROLE_SESSION = Qt.ItemDataRole.UserRole + 1
+
+
+class _SessionItemDelegate(QStyledItemDelegate):
+    """自绘会话行：像素级对齐真实头像、标题、时间、摘要与群徽章，彻底消除错位与裁切。"""
+
+    ROW_HEIGHT = 64
+    AVATAR_SIZE = 42
+
+    def __init__(self, page: "ConversationsPage", parent=None):
+        super().__init__(parent)
+        self._page = page
+        self._pm_cache: dict[tuple[str, int], QPixmap] = {}
+        self._version = 0
+
+    def invalidate_avatars(self, usernames: list[str] | None = None) -> None:
+        if not usernames:
+            self._pm_cache.clear()
+            self._version += 1
+            return
+        targets = set(usernames)
+        for key in [k for k in self._pm_cache if k[0] in targets]:
+            self._pm_cache.pop(key, None)
+
+    def sizeHint(self, option, index) -> QSize:
+        return QSize(0, self.ROW_HEIGHT)
+
+    def _avatar_pixmap(self, username: str, display_name: str, is_group: bool, dpr: float) -> QPixmap:
+        dpr_key = int(round(max(1.0, dpr) * 100))
+        cache_key = (username, dpr_key)
+        cached = self._pm_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        pm: QPixmap | None = None
+        backend = self._page.main.backend
+        if backend is not None and hasattr(backend, "avatar_path"):
+            path = backend.avatar_path(username, allow_network=False)
+            if path:
+                pm = render_rounded_avatar(path, self.AVATAR_SIZE, radius=9, dpr=dpr)
+            elif is_group and hasattr(backend, "group_member_avatar_paths"):
+                member_paths = backend.group_member_avatar_paths(username, limit=4, allow_network=False)
+                if member_paths:
+                    pm = render_group_collage_avatar(member_paths, self.AVATAR_SIZE, radius=9, dpr=dpr)
+        if pm is None:
+            pm = render_monogram_avatar(
+                display_name,
+                self.AVATAR_SIZE,
+                radius=9,
+                dpr=dpr,
+                color_seed=username or display_name,
+            )
+        self._pm_cache[cache_key] = pm
+        return pm
+
+    def paint(self, painter: QPainter, option, index) -> None:
+        session = index.data(_ROLE_SESSION)
+        if not isinstance(session, dict):
+            super().paint(painter, option, index)
+            return
+
+        username = str(session.get("username") or "")
+        name = str(session.get("display_name") or username or "?")
+        is_group = session.get("type") == "group" or username.endswith("@chatroom")
+        time_str = str(session.get("last_time") or "")[5:16]
+        preview = msg_preview({"content": session.get("last_msg_preview")}, 60)
+
+        rect: QRect = option.rect
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        # 1. 圆角行背景（选中为柔和微信绿 + 左侧强调条，悬浮为浅灰）
+        card_rect = QRectF(rect.left() + 4, rect.top() + 2, rect.width() - 8, rect.height() - 4)
+        if selected:
+            bg_path = QPainterPath()
+            bg_path.addRoundedRect(card_rect, 8.0, 8.0)
+            painter.fillPath(bg_path, QColor("#EBF9F1"))
+            painter.setPen(QColor("#C6EED8"))
+            painter.drawPath(bg_path)
+            bar_rect = QRectF(card_rect.left() + 1, card_rect.top() + 10, 3.0, card_rect.height() - 20)
+            bar_path = QPainterPath()
+            bar_path.addRoundedRect(bar_rect, 1.5, 1.5)
+            painter.fillPath(bar_path, QColor("#07C160"))
+        elif hovered:
+            bg_path = QPainterPath()
+            bg_path.addRoundedRect(card_rect, 8.0, 8.0)
+            painter.fillPath(bg_path, QColor("#F4F6F9"))
+
+        # 2. 真实头像（固定 42×42，严格垂直居中）
+        av_x = rect.left() + 14
+        av_y = rect.top() + (rect.height() - self.AVATAR_SIZE) // 2
+        dev = painter.device()
+        dpr = float(dev.devicePixelRatioF()) if dev and hasattr(dev, "devicePixelRatioF") else 1.0
+        pm = self._avatar_pixmap(username, name, is_group, dpr)
+        painter.drawPixmap(av_x, av_y, pm)
+
+        # 3. 文本区域（头像右侧至行右内边距）
+        text_left = av_x + self.AVATAR_SIZE + 10
+        text_right = rect.right() - 12
+        text_w = max(20, text_right - text_left)
+        top_y = rect.top() + 11
+        top_h = 20
+        bot_y = rect.top() + 34
+        bot_h = 19
+
+        # 第 1 行右侧：时间
+        time_font = QFont(option.font)
+        time_font.setPixelSize(11)
+        time_font.setWeight(QFont.Weight.Normal)
+        time_fm = QFontMetrics(time_font)
+        time_w = time_fm.horizontalAdvance(time_str) if time_str else 0
+        if time_str:
+            painter.setFont(time_font)
+            painter.setPen(QColor("#94A3B8"))
+            painter.drawText(
+                QRect(text_right - time_w, top_y, time_w, top_h),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                time_str,
+            )
+
+        # 第 1 行左侧：会话标题（自动右侧省略号，绝不与时间重叠）
+        title_font = QFont(option.font)
+        title_font.setPixelSize(13)
+        title_font.setWeight(QFont.Weight.DemiBold)
+        title_fm = QFontMetrics(title_font)
+        title_avail = max(20, text_w - (time_w + 8 if time_w else 0))
+        title_elided = title_fm.elidedText(name, Qt.TextElideMode.ElideRight, title_avail)
+        painter.setFont(title_font)
+        painter.setPen(QColor("#161B22"))
+        painter.drawText(
+            QRect(text_left, top_y, title_avail, top_h),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            title_elided,
+        )
+
+        # 第 2 行右侧：群聊微徽章（20×16 圆角胶囊，绝不裁切）
+        badge_reserve = 0
+        if is_group:
+            bw, bh = 20, 16
+            bx = text_right - bw
+            by = bot_y + (bot_h - bh) // 2
+            badge_rect = QRectF(bx, by, bw, bh)
+            badge_path = QPainterPath()
+            badge_path.addRoundedRect(badge_rect, 4.0, 4.0)
+            painter.fillPath(badge_path, QColor("#DCFCE7" if selected else "#EBF9F1"))
+            badge_font = QFont(option.font)
+            badge_font.setPixelSize(10)
+            badge_font.setWeight(QFont.Weight.DemiBold)
+            painter.setFont(badge_font)
+            painter.setPen(QColor("#05964B"))
+            painter.drawText(QRect(bx, by, bw, bh), Qt.AlignmentFlag.AlignCenter, "群")
+            badge_reserve = bw + 6
+
+        # 第 2 行左侧：最近消息预览（自动省略号）
+        prev_font = QFont(option.font)
+        prev_font.setPixelSize(12)
+        prev_font.setWeight(QFont.Weight.Normal)
+        prev_fm = QFontMetrics(prev_font)
+        prev_avail = max(20, text_w - badge_reserve)
+        prev_elided = prev_fm.elidedText(preview, Qt.TextElideMode.ElideRight, prev_avail)
+        painter.setFont(prev_font)
+        painter.setPen(QColor("#64748B"))
+        painter.drawText(
+            QRect(text_left, bot_y, prev_avail, bot_h),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            prev_elided,
+        )
+
+        # 4. 非选中行底部分隔线（与文字左对齐）
+        if not selected and not hovered:
+            painter.setPen(QColor("#F1F5F9"))
+            painter.drawLine(text_left, rect.bottom(), text_right, rect.bottom())
+
+        painter.restore()
+
+
+class _AvatarFetchWorker(QThread):
+    """后台按需下载本地 head_image.db 未覆盖的微信官方头像，分批通知列表重绘。"""
+
+    batch_ready = Signal(list)  # list[str] updated usernames
+
+    def __init__(self, backend, usernames: list[str], limit: int = 120):
+        super().__init__()
+        self.backend = backend
+        self.usernames = usernames[:limit]
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        if not hasattr(self.backend, "avatar_path"):
+            return
+        updated: list[str] = []
+        for u in self.usernames:
+            if self._cancel:
+                return
+            try:
+                p = self.backend.avatar_path(u, allow_network=True)
+                if not p and u.endswith("@chatroom") and hasattr(self.backend, "group_member_avatar_paths"):
+                    mp = self.backend.group_member_avatar_paths(u, limit=4, allow_network=True)
+                    if mp:
+                        p = mp[0]
+                if p:
+                    updated.append(u)
+                    if len(updated) >= 6:
+                        self.batch_ready.emit(updated)
+                        updated = []
+            except Exception:
+                continue
+        if updated and not self._cancel:
+            self.batch_ready.emit(updated)
 
 
 class _LoadWorker(QThread):
@@ -27,16 +266,33 @@ class _LoadWorker(QThread):
             msgs = []
         if self._cancel:
             return
-        self._resolve_media(msgs)
+        self._resolve_media_and_avatars(msgs)
         if not self._cancel:
             self.done.emit(self.talker, msgs)
 
-    def _resolve_media(self, msgs: list[dict]):
-        """在 worker 线程里把媒体与表情消息的预览路径解析好（.dat 解密与表情下载不能卡 UI）。
-        结果写入 msg["_preview_path"]（缩略图）与 msg["_open_path"]（点击打开）。"""
+    def _resolve_media_and_avatars(self, msgs: list[dict]):
+        """在 worker 线程里解析媒体/表情预览路径与发言人真实头像（不阻塞 UI）。"""
+        avatar_cache: dict[str, str | None] = {}
+        has_avatar = hasattr(self.backend, "avatar_path")
+        self_u = getattr(getattr(self.backend, "parser", None), "self_username", None)
+
         for m in msgs:
             if self._cancel:
                 return
+            if has_avatar:
+                sender_u = self_u if m.get("direction") == "sent" else (m.get("sender") or m.get("talker"))
+                if sender_u:
+                    if sender_u not in avatar_cache:
+                        try:
+                            avatar_cache[sender_u] = self.backend.avatar_path(
+                                sender_u, allow_network=True
+                            )
+                        except Exception:
+                            avatar_cache[sender_u] = None
+                    ap = avatar_cache.get(sender_u)
+                    if ap:
+                        m["_avatar_path"] = ap
+
             if m.get("type") not in ("image", "video", "emoji", "appmsg/emoji"):
                 continue
             try:
@@ -50,23 +306,39 @@ class _LoadWorker(QThread):
 
 
 class _SessionsWorker(QThread):
-    """后台加载会话列表 + 有消息会话集合（镜像拷贝/探测很慢，不能卡 UI）。"""
+    """后台加载会话列表 + 本地头像库提取 + 有消息会话集合（不能卡 UI）。"""
+
     done = Signal(list, object)  # sessions, present（None=探测失败不筛）
 
     def __init__(self, backend):
         super().__init__()
         self.backend = backend
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
 
     def run(self):
         try:
             sessions = self.backend.sessions(refresh=True)
         except Exception:
             sessions = []
+        if self._cancel:
+            return
+        # 提前从 head_image.db 批量提取本地头像（约十余毫秒），让首屏立即可见真实头像
+        try:
+            if hasattr(self.backend, "avatar_store"):
+                self.backend.avatar_store().ensure_local_db()
+        except Exception:
+            pass
+        if self._cancel:
+            return
         try:
             present = self.backend.session_msg_present()
         except Exception:
             present = None
-        self.done.emit(sessions, present)
+        if not self._cancel:
+            self.done.emit(sessions, present)
 
 
 class ConversationsPage(QWidget):
@@ -76,6 +348,7 @@ class ConversationsPage(QWidget):
         self._sessions: list[dict] = []
         self._worker: _LoadWorker | None = None
         self._sess_worker: _SessionsWorker | None = None
+        self._avatar_worker: _AvatarFetchWorker | None = None
         self._current: str | None = None
         self._limit = 100
 
@@ -88,13 +361,13 @@ class ConversationsPage(QWidget):
 
         # 左：会话列表卡片
         left = QFrame(objectName="card")
-        left.setMinimumWidth(260)
+        left.setMinimumWidth(280)
         ll = QVBoxLayout(left)
         ll.setContentsMargins(12, 12, 12, 12)
         ll.setSpacing(10)
         row = QHBoxLayout()
         row.setSpacing(8)
-        self.filter_edit = QLineEdit(placeholderText="搜索会话名称…")
+        self.filter_edit = QLineEdit(placeholderText="搜索会话名称或微信号…")
         self.filter_edit.setClearButtonEnabled(True)
         self.filter_edit.textChanged.connect(self._render_list)
         btn_refresh = make_button("刷新", "secondary")
@@ -102,8 +375,14 @@ class ConversationsPage(QWidget):
         row.addWidget(self.filter_edit, 1)
         row.addWidget(btn_refresh)
         ll.addLayout(row)
-        self.list = QListWidget()
-        self.list.setUniformItemSizes(True)  # 行高一致，跳过逐项测高（自定义行控件多时为性能瓶颈）
+
+        self.list = QListWidget(objectName="sessionList")
+        self.list.setUniformItemSizes(True)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
+        self.list.setMouseTracking(True)
+        self._delegate = _SessionItemDelegate(self, self.list)
+        self.list.setItemDelegate(self._delegate)
         self.list.currentRowChanged.connect(self._on_select)
         ll.addWidget(self.list, 1)
         split.addWidget(left)
@@ -140,7 +419,7 @@ class ConversationsPage(QWidget):
         split.addWidget(right)
         split.setStretchFactor(0, 0)
         split.setStretchFactor(1, 1)
-        split.setSizes([310, 690])
+        split.setSizes([324, 676])
 
     # ---------- 数据 ----------
 
@@ -150,6 +429,7 @@ class ConversationsPage(QWidget):
 
     def on_backend_changed(self):
         self._sessions = []
+        self._delegate.invalidate_avatars()
         self.refresh()
 
     def refresh(self):
@@ -168,52 +448,66 @@ class ConversationsPage(QWidget):
         if present is not None:
             sessions = [s for s in sessions if s["username"] in present]
         self._sessions = sessions
-        self.filter_edit.setPlaceholderText("搜索会话名称…")
+        self._delegate.invalidate_avatars()
+        self.filter_edit.setPlaceholderText("搜索会话名称或微信号…")
         self._render_list()
+        self._start_missing_avatar_fetch()
+
+    def _start_missing_avatar_fetch(self):
+        b = self.main.backend
+        if not b or not hasattr(b, "avatar_path"):
+            return
+        if self._avatar_worker and self._avatar_worker.isRunning():
+            self._avatar_worker.cancel()
+            self._avatar_worker.wait(1000)
+        missing = [
+            s["username"]
+            for s in self._sessions
+            if not b.avatar_path(s["username"], allow_network=False)
+        ]
+        if not missing:
+            return
+        self._avatar_worker = _AvatarFetchWorker(b, missing, limit=120)
+        self._avatar_worker.batch_ready.connect(self._on_avatars_ready)
+        self._avatar_worker.start()
+
+    def _on_avatars_ready(self, usernames: list[str]):
+        self._delegate.invalidate_avatars(usernames)
+        self.list.viewport().update()
 
     def _render_list(self):
         self.list.setUpdatesEnabled(False)
+        prev_current = self._current
+        self.list.blockSignals(True)
         self.list.clear()
         kw = self.filter_edit.text().strip().lower()
+        restore_row = -1
         try:
             for s in self._sessions:
-                name = s.get("display_name") or s["username"]
-                if kw and kw not in name.lower():
+                username = s["username"]
+                name = s.get("display_name") or username
+                if kw and kw not in name.lower() and kw not in username.lower():
                     continue
                 item = QListWidgetItem()
-                item.setData(Qt.ItemDataRole.UserRole, s["username"])
-                w = QWidget()
-                h = QHBoxLayout(w)
-                h.setContentsMargins(6, 6, 6, 6)
-                h.addWidget(Avatar(name, 40))
-                box = QVBoxLayout()
-                box.setSpacing(2)
-                top = QHBoxLayout()
-                title = QLabel(name)
-                title.setStyleSheet("font-weight:600;")
-                t = QLabel((s.get("last_time") or "")[5:16])
-                t.setStyleSheet("color:#8A8F99; font-size:11px;")
-                top.addWidget(title, 1)
-                top.addWidget(t)
-                preview = QLabel(msg_preview({"content": s.get("last_msg_preview")}, 36))
-                preview.setStyleSheet("color:#8A8F99; font-size:12px;")
-                box.addLayout(top)
-                box.addWidget(preview)
-                h.addLayout(box, 1)
-                badge = QLabel("群" if s["type"] == "group" else "")
-                badge.setStyleSheet("color:#07C160; font-size:11px;")
-                h.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
-                item.setSizeHint(w.sizeHint())
+                item.setData(_ROLE_USERNAME, username)
+                item.setData(_ROLE_SESSION, s)
+                item.setToolTip(f"{name}\n{username}")
                 self.list.addItem(item)
-                self.list.setItemWidget(item, w)
+                if prev_current and username == prev_current:
+                    restore_row = self.list.count() - 1
+            if restore_row >= 0:
+                self.list.setCurrentRow(restore_row)
         finally:
+            self.list.blockSignals(False)
             self.list.setUpdatesEnabled(True)
 
     def _on_select(self, row: int):
         if row < 0:
             return
         item = self.list.item(row)
-        talker = item.data(Qt.ItemDataRole.UserRole)
+        if item is None:
+            return
+        talker = item.data(_ROLE_USERNAME)
         self._current = talker
         self._limit = 100
         self._load()
@@ -252,7 +546,8 @@ class ConversationsPage(QWidget):
         for m in msgs:
             self.msg_lay.insertWidget(
                 self.msg_lay.count() - 1,
-                BubbleMessage(m, show_sender=is_group, backend=self.main.backend))
+                BubbleMessage(m, show_sender=is_group, backend=self.main.backend),
+            )
         # 显式设定内容最小高度，触发 ScrollArea 滚动（布局压缩的已知问题）
         self.msg_box.setMinimumHeight(0)
         self.msg_box.setMinimumHeight(self.msg_lay.sizeHint().height())
@@ -267,5 +562,9 @@ class ConversationsPage(QWidget):
         if self._worker and self._worker.isRunning():
             self._worker.cancel()
             self._worker.wait(3000)
+        if self._avatar_worker and self._avatar_worker.isRunning():
+            self._avatar_worker.cancel()
+            self._avatar_worker.wait(3000)
         if self._sess_worker and self._sess_worker.isRunning():
+            self._sess_worker.cancel()
             self._sess_worker.wait(3000)

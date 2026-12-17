@@ -21,6 +21,7 @@ MIRROR_DIR = PROJECT / "mirror"
 OUTPUT_DIR = PROJECT / "output"
 THUMB_CACHE = OUTPUT_DIR / ".thumbcache"
 EMOJI_CACHE = OUTPUT_DIR / ".emojicache"
+AVATAR_CACHE = OUTPUT_DIR / ".avatarcache"
 
 
 def cli_invocation(args: list[str]) -> tuple[str, list[str]]:
@@ -54,6 +55,7 @@ class Backend:
         self.dec = Decryptor(db_storage, keys, MIRROR_DIR)
         self.parser = Parser(self.dec, db_storage.parent)
         self._sessions: list[dict] | None = None
+        self._avatars = None
 
     # ---------- 会话 ----------
 
@@ -141,6 +143,40 @@ class Backend:
             allow_network=allow_network,
         )
         return str(p) if p else None
+
+    # ---------- 真实用户 / 群聊头像 ----------
+
+    def avatar_store(self):
+        if self._avatars is None:
+            from wxwatch.avatar import AvatarStore
+
+            self._avatars = AvatarStore(self.dec, self.parser, AVATAR_CACHE)
+        return self._avatars
+
+    def avatar_path(self, username: str | None, *, allow_network: bool = False) -> str | None:
+        """返回用户或群聊真实头像的本地文件路径（默认仅查本地库与磁盘缓存，不阻塞网络）。"""
+        if not username:
+            return None
+        store = self.avatar_store()
+        p = store.resolve(username, allow_network=allow_network) if allow_network else store.get_cached(username)
+        return str(p) if p else None
+
+    def group_member_avatar_paths(self, room_username: str, limit: int = 4, *, allow_network: bool = False) -> list[str]:
+        """群聊本身无头像时，收集前 limit 位群成员的真实头像路径用于拼图。"""
+        if not room_username or not room_username.endswith("@chatroom"):
+            return []
+        members = self.parser.chatroom_members(room_username)
+        if not members:
+            return []
+        store = self.avatar_store()
+        paths: list[str] = []
+        for m in members:
+            p = store.resolve(m, allow_network=allow_network) if allow_network else store.get_cached(m)
+            if p is not None:
+                paths.append(str(p))
+                if len(paths) >= limit:
+                    break
+        return paths
 
     def media_preview_for(self, msg: dict) -> tuple[str | None, str | None]:
         """返回 (预览路径, 点击打开路径)。

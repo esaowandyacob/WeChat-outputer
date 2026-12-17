@@ -13,6 +13,7 @@ import contextlib
 import os
 import shutil
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -54,11 +55,31 @@ def mute_c_stderr():
         os.close(saved)
 
 
-def _atomic_copy(src: Path, dst: Path):
-    """先拷临时文件再 rename：读者永远拿到完整文件，不会读到写一半的镜像。"""
-    tmp = dst.with_name(f"{dst.name}.tmp{os.getpid()}")
-    shutil.copyfile(src, tmp)
-    os.replace(tmp, dst)
+def _atomic_copy(src: Path, dst: Path, *, allow_existing_on_lock: bool = False):
+    """先拷临时文件再 rename：读者永远拿到完整文件，不会读到写一半的镜像。
+
+    多线程并发刷新同一路径时，使用线程唯一临时名避免互相覆盖；
+    Windows 上若目标镜像正被其他线程的 SQLite 连接占用（WinError 32/5），
+    先短暂退避重试，仍被占用且已有完整旧镜像时（非强制重拷）安全复用旧镜像。"""
+    tmp = dst.with_name(f"{dst.name}.tmp{os.getpid()}.{threading.get_ident()}")
+    try:
+        shutil.copyfile(src, tmp)
+        last_err: OSError | None = None
+        for attempt in range(4):
+            try:
+                os.replace(tmp, dst)
+                return
+            except PermissionError as e:
+                last_err = e
+                time.sleep(0.06 * (attempt + 1))
+        if allow_existing_on_lock and dst.exists() and dst.stat().st_size > 0:
+            return
+        if last_err is not None:
+            raise last_err
+    finally:
+        with contextlib.suppress(OSError):
+            if tmp.exists():
+                tmp.unlink()
 
 
 class Decryptor:
@@ -68,6 +89,16 @@ class Decryptor:
         self.mirror_dir = Path(mirror_dir)
         self.mirror_dir.mkdir(parents=True, exist_ok=True)
         self._state: dict[str, tuple[int, float]] = {}  # rel -> (size, mtime) of main db
+        self._locks_guard = threading.Lock()
+        self._path_locks: dict[str, threading.RLock] = {}
+
+    def _lock_for(self, rel: str) -> threading.RLock:
+        with self._locks_guard:
+            lock = self._path_locks.get(rel)
+            if lock is None:
+                lock = threading.RLock()
+                self._path_locks[rel] = lock
+            return lock
 
     def _key_for(self, rel: str) -> str:
         if rel not in self.keys:
@@ -78,43 +109,59 @@ class Decryptor:
         return self.mirror_dir / rel
 
     def refresh(self, rel: str, copy_main: bool | None = None) -> Path:
-        """刷新单个 db 的镜像（db + wal）。返回镜像 db 路径。"""
-        src = self.db_storage / rel
-        dst = self.mirror_path(rel)
-        dst.parent.mkdir(parents=True, exist_ok=True)
+        """刷新单个 db 的镜像（db + wal）。返回镜像 db 路径（线程安全）。"""
+        with self._lock_for(rel):
+            src = self.db_storage / rel
+            dst = self.mirror_path(rel)
+            dst.parent.mkdir(parents=True, exist_ok=True)
 
-        st = src.stat()
-        sig = (st.st_size, st.st_mtime)
-        if copy_main is None:
-            copy_main = self._state.get(rel) != sig or not dst.exists()
-        if copy_main:
-            _atomic_copy(src, dst)
-            self._state[rel] = sig
-        wal = src.with_name(src.name + "-wal")
-        if wal.exists():
-            # WAL 未变化时不重拷（大库 WAL 可达数百 MB，每次刷新都拷会拖垮轮询）
-            wst = wal.stat()
-            wsig = (wst.st_size, wst.st_mtime)
-            wdst = dst.with_name(dst.name + "-wal")
-            if self._state.get(rel + "-wal") != wsig or not wdst.exists():
-                _atomic_copy(wal, wdst)
-                self._state[rel + "-wal"] = wsig
-        # 旧 shm 会让 SQLite 走 wal-index 恢复，删掉避免读到过期索引
-        shm = dst.with_name(dst.name + "-shm")
-        if shm.exists():
-            shm.unlink()
-        return dst
+            st = src.stat()
+            sig = (st.st_size, st.st_mtime)
+            forced = copy_main is True
+            need_main = forced if copy_main is not None else (
+                self._state.get(rel) != sig or not dst.exists()
+            )
+            copied_any = False
+            if need_main:
+                _atomic_copy(src, dst, allow_existing_on_lock=not forced)
+                if dst.exists():
+                    self._state[rel] = sig
+                    copied_any = True
+            wal = src.with_name(src.name + "-wal")
+            if wal.exists():
+                # WAL 未变化时不重拷（大库 WAL 可达数百 MB，每次刷新都拷会拖垮轮询）
+                wst = wal.stat()
+                wsig = (wst.st_size, wst.st_mtime)
+                wdst = dst.with_name(dst.name + "-wal")
+                if self._state.get(rel + "-wal") != wsig or not wdst.exists():
+                    _atomic_copy(wal, wdst, allow_existing_on_lock=not forced)
+                    if wdst.exists():
+                        self._state[rel + "-wal"] = wsig
+                        copied_any = True
+            # 旧 shm 会让 SQLite 走 wal-index 恢复，仅在刷新了镜像时尝试删除；
+            # Windows 上若其他线程正持有连接，忽略锁冲突以免破坏并发读取。
+            shm = dst.with_name(dst.name + "-shm")
+            if copied_any and shm.exists():
+                with contextlib.suppress(OSError):
+                    shm.unlink()
+            return dst
 
     def connect(self, rel: str, refresh: bool = True) -> sqlite.Connection:
         """打开镜像后的加密库（只读语义，但连接本身可读写镜像副本）。
 
-        微信可能在拷贝瞬间 checkpoint/写入 → 镜像撕裂（HMAC 校验失败/库损坏）。
-        这里先做一次轻量完整性探测，失败则强制重拷主库重试（线性退避）。
-        """
+        微信可能在拷贝瞬间 checkpoint/写入 → 镜像撕裂（HMAC 校验失败/库损坏），
+        或 Windows 多线程并发刷新瞬间锁冲突 → 线性退避重试。"""
         last_err: Exception | None = None
         for attempt in range(3):
-            dst = self.refresh(rel, copy_main=True if attempt else None) if refresh \
-                else self.mirror_path(rel)
+            try:
+                dst = self.refresh(rel, copy_main=True if attempt else None) if refresh \
+                    else self.mirror_path(rel)
+            except OSError as e:
+                last_err = e
+                dst = self.mirror_path(rel)
+                if not (dst.exists() and dst.stat().st_size > 0):
+                    time.sleep(0.2 * (attempt + 1))
+                    continue
             conn = sqlite.connect(str(dst), timeout=10)
             try:
                 with mute_c_stderr():
@@ -122,7 +169,7 @@ class Decryptor:
                     conn.execute("PRAGMA cipher_compatibility = 4")
                     conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
                 return conn
-            except sqlite.DatabaseError as e:
+            except (sqlite.DatabaseError, OSError) as e:
                 last_err = e
                 conn.close()
                 time.sleep(0.3 * (attempt + 1))

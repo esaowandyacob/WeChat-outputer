@@ -21,6 +21,7 @@ if _icons_dir.is_dir():
 _binaries = []
 _hiddenimports = [
     'wxwatch',
+    'wxwatch.avatar',
     'wxwatch.dataroot',
     'wxwatch.decryptor',
     'wxwatch.emoji',

@@ -1,11 +1,20 @@
-"""共享 UI 组件：头像、消息类型徽章、聊天气泡（含动图表情）、步骤标签、表格与按钮。"""
+"""共享 UI 组件：真实头像渲染（含圆角裁剪与群聊拼图）、消息类型徽章、聊天气泡（含动图表情）、步骤标签、表格与按钮。"""
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QUrl
-from PySide6.QtGui import QDesktopServices, QMovie, QPixmap
+from PySide6.QtCore import QRect, QRectF, QSize, Qt, QUrl
+from PySide6.QtGui import (
+    QColor,
+    QDesktopServices,
+    QFont,
+    QMovie,
+    QPainter,
+    QPainterPath,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -23,23 +32,192 @@ _AVATAR_COLORS = [
 ]
 
 
-class Avatar(QLabel):
-    """圆角头像：名字首字符 + 稳定配色。"""
+def avatar_color(seed: str) -> str:
+    """根据名字/ID 生成跨运行稳定的头像底色。"""
+    digest = hashlib.md5((seed or "?").encode("utf-8", errors="ignore")).digest()
+    return _AVATAR_COLORS[digest[0] % len(_AVATAR_COLORS)]
 
-    def __init__(self, name: str, size: int = 36):
-        super().__init__()
-        self.setFixedSize(size, size)
-        ch = (name or "?").strip()
-        ch = ch[0].upper() if ch else "?"
-        color = _AVATAR_COLORS[abs(hash(name or "?")) % len(_AVATAR_COLORS)]
-        self.setText(ch)
-        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        radius = min(size // 2, max(8, size // 3))
-        font_px = max(11, size // 2 - 3)
-        self.setStyleSheet(
-            f"background:{color}; color:white; border-radius:{radius}px;"
-            f"font-weight:700; font-size:{font_px}px;"
+
+def _scaled_square(pm: QPixmap, target_px: int) -> QPixmap:
+    if pm.width() != pm.height():
+        side = min(pm.width(), pm.height())
+        x = (pm.width() - side) // 2
+        y = (pm.height() - side) // 2
+        pm = pm.copy(x, y, side, side)
+    if pm.width() != target_px or pm.height() != target_px:
+        pm = pm.scaled(
+            target_px,
+            target_px,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
         )
+    return pm
+
+
+def render_rounded_avatar(
+    image_path: str | Path,
+    size: int = 40,
+    radius: int | None = None,
+    dpr: float = 1.0,
+) -> QPixmap | None:
+    """将真实图片居中裁剪并绘制为圆角抗锯齿头像 QPixmap。"""
+    pm = QPixmap(str(image_path))
+    if pm.isNull():
+        return None
+    dpr = max(1.0, float(dpr))
+    px = max(1, int(round(size * dpr)))
+    rad = (min(size // 2, max(6, size // 5)) if radius is None else radius) * dpr
+    sq = _scaled_square(pm, px)
+    out = QPixmap(px, px)
+    out.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(out)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    clip = QPainterPath()
+    clip.addRoundedRect(QRectF(0, 0, px, px), rad, rad)
+    painter.setClipPath(clip)
+    painter.drawPixmap(0, 0, sq)
+    painter.end()
+    out.setDevicePixelRatio(dpr)
+    return out
+
+
+def render_group_collage_avatar(
+    image_paths: list[str | Path],
+    size: int = 40,
+    radius: int | None = None,
+    dpr: float = 1.0,
+) -> QPixmap | None:
+    """将 2~4 张群成员头像合成为微信风格的 2×2 圆角群聊头像。"""
+    valid: list[QPixmap] = []
+    for p in image_paths[:4]:
+        pm = QPixmap(str(p))
+        if not pm.isNull():
+            valid.append(pm)
+    if not valid:
+        return None
+    if len(valid) == 1:
+        return render_rounded_avatar(image_paths[0], size=size, radius=radius, dpr=dpr)
+
+    dpr = max(1.0, float(dpr))
+    px = max(1, int(round(size * dpr)))
+    rad = (min(size // 2, max(6, size // 5)) if radius is None else radius) * dpr
+    pad = max(2, int(round(2 * dpr)))
+    gap = max(1, int(round(2 * dpr)))
+    cell = max(1, (px - pad * 2 - gap) // 2)
+
+    out = QPixmap(px, px)
+    out.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(out)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    clip = QPainterPath()
+    clip.addRoundedRect(QRectF(0, 0, px, px), rad, rad)
+    painter.setClipPath(clip)
+    painter.fillRect(0, 0, px, px, QColor("#E2E8F0"))
+
+    if len(valid) == 2:
+        y = (px - cell) // 2
+        positions = [(pad, y), (pad + cell + gap, y)]
+    elif len(valid) == 3:
+        top_x = (px - cell) // 2
+        positions = [(top_x, pad), (pad, pad + cell + gap), (pad + cell + gap, pad + cell + gap)]
+    else:
+        positions = [
+            (pad, pad),
+            (pad + cell + gap, pad),
+            (pad, pad + cell + gap),
+            (pad + cell + gap, pad + cell + gap),
+        ]
+    for pm, (x, y) in zip(valid, positions):
+        tile = _scaled_square(pm, cell)
+        painter.drawPixmap(x, y, tile)
+    painter.end()
+    out.setDevicePixelRatio(dpr)
+    return out
+
+
+def render_monogram_avatar(
+    name: str,
+    size: int = 40,
+    radius: int | None = None,
+    dpr: float = 1.0,
+    *,
+    color_seed: str | None = None,
+) -> QPixmap:
+    """无真实图片时的圆角首字占位头像。"""
+    dpr = max(1.0, float(dpr))
+    px = max(1, int(round(size * dpr)))
+    rad = (min(size // 2, max(6, size // 5)) if radius is None else radius) * dpr
+    ch = (name or "?").strip()
+    ch = ch[0].upper() if ch else "?"
+    bg = QColor(avatar_color(color_seed or name or "?"))
+
+    out = QPixmap(px, px)
+    out.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(out)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+    clip = QPainterPath()
+    clip.addRoundedRect(QRectF(0, 0, px, px), rad, rad)
+    painter.fillPath(clip, bg)
+    font = QFont()
+    font.setPixelSize(max(11, int(round(size * 0.44 * dpr))))
+    font.setWeight(QFont.Weight.Bold)
+    painter.setFont(font)
+    painter.setPen(QColor("#FFFFFF"))
+    painter.drawText(QRect(0, 0, px, px), Qt.AlignmentFlag.AlignCenter, ch)
+    painter.end()
+    out.setDevicePixelRatio(dpr)
+    return out
+
+
+class Avatar(QLabel):
+    """圆角头像：优先显示真实用户/群聊头像，缺失时回退稳定配色首字头像。"""
+
+    def __init__(
+        self,
+        name: str,
+        size: int = 36,
+        image_path: str | Path | None = None,
+        pixmap: QPixmap | None = None,
+        color_seed: str | None = None,
+    ):
+        super().__init__()
+        self._name = name
+        self._size = size
+        self._color_seed = color_seed or name
+        self.setFixedSize(size, size)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setStyleSheet("background: transparent; border: none;")
+        if pixmap is not None and not pixmap.isNull():
+            self.setPixmap(pixmap)
+        elif image_path:
+            self.set_avatar_path(image_path)
+        else:
+            self._apply_monogram()
+
+    def _apply_monogram(self) -> None:
+        dpr = float(self.devicePixelRatioF()) if hasattr(self, "devicePixelRatioF") else 1.0
+        self.setPixmap(
+            render_monogram_avatar(self._name, self._size, dpr=dpr, color_seed=self._color_seed)
+        )
+
+    def set_avatar_path(self, image_path: str | Path | None) -> bool:
+        if image_path:
+            dpr = float(self.devicePixelRatioF()) if hasattr(self, "devicePixelRatioF") else 1.0
+            pm = render_rounded_avatar(image_path, self._size, dpr=dpr)
+            if pm is not None:
+                self.setPixmap(pm)
+                return True
+        self._apply_monogram()
+        return False
+
+    def set_avatar_pixmap(self, pm: QPixmap | None) -> None:
+        if pm is not None and not pm.isNull():
+            self.setPixmap(pm)
+        else:
+            self._apply_monogram()
 
 
 _TYPE_META = {
@@ -99,11 +277,7 @@ def make_step_badge(num: str) -> QLabel:
 
 
 class BubbleMessage(QWidget):
-    """聊天气泡：头像 + 名字 + 时间 + 内容气泡（我方右侧绿色；支持动图表情与图片/视频缩略图）。
-
-    图片/视频/表情消息：若加载线程已把解密/缓存路径放进 msg["_preview_path"]，
-    则显示缩略图（GIF 表情支持 QMovie 动图播放，视频带 ▶ 角标），点击用系统程序打开。
-    """
+    """聊天气泡：真实头像 + 名字 + 时间 + 内容气泡（我方右侧绿色；支持动图表情与图片/视频缩略图）。"""
 
     MAX_IMG_W = 240
     MAX_EMOJI_DIM = 148
@@ -114,15 +288,27 @@ class BubbleMessage(QWidget):
         self._backend = backend
         self._movie: QMovie | None = None
         sent = msg.get("direction") == "sent"
+        sender_id = (
+            getattr(getattr(backend, "parser", None), "self_username", None)
+            if sent
+            else (msg.get("sender") or msg.get("talker"))
+        )
         name = msg.get("sender_name") or msg.get("talker_name") or "?"
         if sent:
             name = "我"
+
+        avatar_path = msg.get("_avatar_path")
+        if not avatar_path and backend is not None and sender_id and hasattr(backend, "avatar_path"):
+            try:
+                avatar_path = backend.avatar_path(sender_id, allow_network=False)
+            except Exception:
+                avatar_path = None
 
         outer = QHBoxLayout(self)
         outer.setContentsMargins(14, 5, 14, 5)
         outer.setSpacing(10)
 
-        avatar = Avatar(name, 34)
+        avatar = Avatar(name, 36, image_path=avatar_path, color_seed=str(sender_id or name))
         box = QVBoxLayout()
         box.setSpacing(3)
         meta = QLabel()
@@ -130,7 +316,7 @@ class BubbleMessage(QWidget):
             f"{name} · {msg.get('time', '')}" if show_sender else (msg.get("time") or "")
         )
         meta.setText(meta_text)
-        meta.setStyleSheet("color:#8A93A2; font-size:11px;")
+        meta.setStyleSheet("color:#8A93A2; font-size:11px; background:transparent;")
 
         content = self._make_content(msg, sent)
         align = Qt.AlignmentFlag.AlignRight if sent else Qt.AlignmentFlag.AlignLeft
