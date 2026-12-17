@@ -61,6 +61,7 @@ class SearchPage(QWidget):
         super().__init__()
         self.main = main
         self._worker: _SearchWorker | None = None
+        self._workers: set[QThread] = set()
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 18, 24, 18)
@@ -151,6 +152,8 @@ class SearchPage(QWidget):
         self._worker = _SearchWorker(b, kw,
                                      self.chat_combo.currentData(),
                                      self.type_combo.currentData())
+        self._workers.add(self._worker)
+        self._worker.finished.connect(lambda w=self._worker: self._workers.discard(w))
         self._worker.hit.connect(self._add_row)
         self._worker.progressed.connect(
             lambda c: self.status.setText(f"已扫描 {c} 行…"))
@@ -163,7 +166,10 @@ class SearchPage(QWidget):
     def _cancel(self):
         if self._worker and self._worker.isRunning():
             self._worker.cancel()
-            self._worker.wait(5000)
+            self._worker.wait(10000)
+        for worker in list(self._workers):
+            if worker.isRunning():
+                worker.wait(10000)
         self._worker = None
 
     def _add_row(self, m: dict):

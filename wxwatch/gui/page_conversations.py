@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 from PySide6.QtCore import QRect, QRectF, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
@@ -314,8 +316,10 @@ class _LoadWorker(QThread):
                 if sender_u:
                     if sender_u not in avatar_cache:
                         try:
+                            # Never perform network I/O in a per-chat worker: a slow
+                            # proxy/CDN request used to keep QThread alive for minutes.
                             avatar_cache[sender_u] = self.backend.avatar_path(
-                                sender_u, allow_network=True
+                                sender_u, allow_network=False
                             )
                         except Exception:
                             avatar_cache[sender_u] = None
@@ -379,8 +383,13 @@ class ConversationsPage(QWidget):
         self._worker: _LoadWorker | None = None
         self._sess_worker: _SessionsWorker | None = None
         self._avatar_worker: _AvatarFetchWorker | None = None
+        # Keep replaced/cancelled workers strongly referenced until Qt reports
+        # QThread.finished; dropping the last Python ref while run() is active
+        # aborts the entire process from QThread::~QThread().
+        self._workers: set[QThread] = set()
         self._current: str | None = None
         self._limit = 100
+        self._load_generation = 0
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(20, 18, 20, 18)
@@ -469,8 +478,13 @@ class ConversationsPage(QWidget):
             return
         self.filter_edit.setPlaceholderText("正在加载会话…")
         self._sess_worker = _SessionsWorker(b)
+        self._retain_worker(self._sess_worker)
         self._sess_worker.done.connect(self._on_sessions)
         self._sess_worker.start()
+
+    def _retain_worker(self, worker: QThread) -> None:
+        self._workers.add(worker)
+        worker.finished.connect(lambda w=worker: self._workers.discard(w))
 
     def _on_sessions(self, sessions: list, present):
         # 隐藏 0 消息会话（session 表里有很多从未聊过的联系人）；探测失败则不筛
@@ -483,12 +497,17 @@ class ConversationsPage(QWidget):
         self._start_missing_avatar_fetch()
 
     def _start_missing_avatar_fetch(self):
+        # macOS network proxy resolution can block inside SystemConfiguration
+        # and keep Qt's worker alive during application shutdown. Local
+        # head_image.db avatars remain available without this optional fetch.
+        if sys.platform == "darwin":
+            return
         b = self.main.backend
         if not b or not hasattr(b, "avatar_path"):
             return
         if self._avatar_worker and self._avatar_worker.isRunning():
             self._avatar_worker.cancel()
-            self._avatar_worker.wait(1000)
+            self._avatar_worker.wait(10000)
         missing = [
             s["username"]
             for s in self._sessions
@@ -496,7 +515,10 @@ class ConversationsPage(QWidget):
         ]
         if not missing:
             return
-        self._avatar_worker = _AvatarFetchWorker(b, missing, limit=None)
+        # Avatar CDN lookup is optional; cap the background batch so closing or
+        # switching pages never leaves hundreds of proxy requests in flight.
+        self._avatar_worker = _AvatarFetchWorker(b, missing, limit=8)
+        self._retain_worker(self._avatar_worker)
         self._avatar_worker.batch_ready.connect(self._on_avatars_ready)
         self._avatar_worker.start()
 
@@ -552,9 +574,26 @@ class ConversationsPage(QWidget):
         self.chat_title.setText("加载中…")
         if self._worker and self._worker.isRunning():
             self._worker.cancel()
-        self._worker = _LoadWorker(b, self._current, self._limit)
-        self._worker.done.connect(self._render_msgs)
+            # The old worker must finish before its Python wrapper can be
+            # replaced. This also prevents stale results from racing a new
+            # message view during rapid conversation switching.
+            self._worker.wait(15000)
+        self._load_generation += 1
+        generation = self._load_generation
+        talker = self._current
+        self._worker = _LoadWorker(b, talker, self._limit)
+        self._retain_worker(self._worker)
+        self._worker.done.connect(
+            lambda loaded_talker, msgs, g=generation: self._render_msgs_if_current(
+                g, loaded_talker, msgs
+            )
+        )
         self._worker.start()
+
+    def _render_msgs_if_current(self, generation: int, talker: str, msgs: list[dict]):
+        if generation != self._load_generation:
+            return
+        self._render_msgs(talker, msgs)
 
     def _render_msgs(self, talker: str, msgs: list[dict]):
         if talker != self._current:
@@ -602,10 +641,16 @@ class ConversationsPage(QWidget):
     def on_close(self):
         if self._worker and self._worker.isRunning():
             self._worker.cancel()
-            self._worker.wait(3000)
+            self._worker.wait(10000)
         if self._avatar_worker and self._avatar_worker.isRunning():
             self._avatar_worker.cancel()
-            self._avatar_worker.wait(3000)
+            self._avatar_worker.wait(15000)
         if self._sess_worker and self._sess_worker.isRunning():
             self._sess_worker.cancel()
-            self._sess_worker.wait(3000)
+            self._sess_worker.wait(10000)
+        # Ensure no Python-owned QThread wrapper is destroyed while its native
+        # thread is still executing. _LoadWorker is local-only now; avatar
+        # requests have a strict small cap and are also cancellation-aware.
+        for worker in list(self._workers):
+            if worker.isRunning():
+                worker.wait(10000)

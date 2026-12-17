@@ -498,4 +498,4 @@ class HomePage(QWidget):
 
     def on_close(self):
         if self._key_worker and self._key_worker.isRunning():
-            self._key_worker.wait(5000)
+            self._key_worker.wait(15000)

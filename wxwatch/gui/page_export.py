@@ -485,6 +485,7 @@ class ExportPage(QWidget):
         self._updating_table = False
         self._sess_worker: _ExportSessionsWorker | None = None
         self._export_worker: _BatchExportWorker | None = None
+        self._workers: set[QThread] = set()
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 18, 24, 18)
@@ -715,6 +716,8 @@ class ExportPage(QWidget):
         self.btn_refresh.setEnabled(False)
         self.sel_summary.setText("正在统计可导出会话…")
         self._sess_worker = _ExportSessionsWorker(b, refresh=force)
+        self._workers.add(self._sess_worker)
+        self._sess_worker.finished.connect(lambda w=self._sess_worker: self._workers.discard(w))
         self._sess_worker.done.connect(self._on_sessions_loaded)
         self._sess_worker.start()
 
@@ -951,6 +954,10 @@ class ExportPage(QWidget):
         self._export_worker = _BatchExportWorker(
             b, targets, fmt, out_dir, copy_media, start_ts, end_ts, time_label
         )
+        self._workers.add(self._export_worker)
+        self._export_worker.finished.connect(
+            lambda w=self._export_worker: self._workers.discard(w)
+        )
         self._export_worker.progressed.connect(self._on_progress)
         self._export_worker.finished_batch.connect(self._on_export_done)
         self._export_worker.start()
@@ -1008,7 +1015,10 @@ class ExportPage(QWidget):
     def on_close(self):
         if self._export_worker and self._export_worker.isRunning():
             self._export_worker.cancel()
-            self._export_worker.wait(5000)
+            self._export_worker.wait(10000)
         if self._sess_worker and self._sess_worker.isRunning():
             self._sess_worker.cancel()
-            self._sess_worker.wait(5000)
+            self._sess_worker.wait(10000)
+        for worker in list(self._workers):
+            if worker.isRunning():
+                worker.wait(10000)

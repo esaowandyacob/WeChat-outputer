@@ -231,6 +231,7 @@ class AvatarStore:
             urls,
             self.cache_dir,
             allow_network=allow_network,
+            timeout=1.5,
         )
         if downloaded is not None:
             with self._lock:

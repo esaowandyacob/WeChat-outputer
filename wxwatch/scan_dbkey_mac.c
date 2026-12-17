@@ -685,8 +685,14 @@ static void walk_process_regions(
         }
 
         if (size == 0 || address + size < address) break;
+        /*
+         * Keep the current recursion depth while advancing leaf regions.
+         * Resetting to depth=0 here re-enters the same parent submap on
+         * modern macOS, repeatedly returning its first child region and
+         * spinning forever. mach_vm_region_recurse advances out of nested
+         * submaps when called again at the same depth after address += size.
+         */
         address += size;
-        depth = 0;
     }
     if (scanned_bytes > 0) {
         fprintf(stderr, "[scan_dbkey_mac] pass %d 完成：共扫描 %llu MB，命中 %zu 把密钥（覆盖 %zu/%zu 个库）\n",
@@ -743,7 +749,7 @@ static int run_file_mode(const char *dump_path, DbTarget *targets, size_t target
 int main(int argc, char **argv) {
     init_tables();
     if (argc < 2) {
-        fprintf(stderr, "usage: scan_dbkey_mac <pid> [db_path ...]\n");
+        fprintf(stderr, "usage: scan_dbkey_mac [--ro-fallback] <pid> [db_path ...]\n");
         return 2;
     }
 
@@ -759,14 +765,25 @@ int main(int argc, char **argv) {
         return rc;
     }
 
-    int pid = atoi(argv[1]);
+    int include_ro_fallback = 0;
+    int pid_index = 1;
+    if (strcmp(argv[1], "--ro-fallback") == 0) {
+        include_ro_fallback = 1;
+        pid_index = 2;
+    }
+    if (argc <= pid_index) {
+        fprintf(stderr, "usage: scan_dbkey_mac [--ro-fallback] <pid> [db_path ...]\n");
+        return 2;
+    }
+
+    int pid = atoi(argv[pid_index]);
     if (pid <= 0) {
         fprintf(stderr, "invalid pid\n");
         return 2;
     }
 
     DbTarget *targets = NULL;
-    size_t target_count = load_targets(2, argc, argv, &targets);
+    size_t target_count = load_targets(pid_index + 1, argc, argv, &targets);
 
     mach_port_t task = MACH_PORT_NULL;
     kern_return_t kr = task_for_pid(mach_task_self(), pid, &task);
@@ -791,7 +808,13 @@ int main(int argc, char **argv) {
     if (!all_targets_solved(targets, target_count) && has_unsolved_salt_addrs(targets, target_count)) {
         walk_process_regions(task, buffer, targets, target_count, &emitted, &visited, 2, 0);
     }
-    if (!all_targets_solved(targets, target_count)) {
+    /*
+     * Read-only non-executable mappings are a very expensive fallback on
+     * current macOS. The normal GUI extraction intentionally stops after the
+     * writable-memory passes so keys already found are returned promptly.
+     * Callers may opt in for a targeted retry with --ro-fallback.
+     */
+    if (include_ro_fallback && !all_targets_solved(targets, target_count)) {
         walk_process_regions(task, buffer, targets, target_count, &emitted, &visited, 3, 1);
     }
 

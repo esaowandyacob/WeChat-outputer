@@ -446,7 +446,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         if self._update_worker and self._update_worker.isRunning():
-            self._update_worker.wait(1500)
+            self._update_worker.wait(15000)
         if self._imgkey_proc is not None:
             self._imgkey_proc.terminate()
             self._imgkey_proc.waitForFinished(1500)

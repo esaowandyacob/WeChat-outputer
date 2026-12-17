@@ -32,6 +32,8 @@ from wxwatch.keyscan import collect_db_salts, match_keys_to_dbs, write_keys_file
 
 MEM_KEY_LINE_RE = re.compile(r"^WXMEM\s+([0-9a-fA-F]{64})\s*$")
 WECHAT_EXECUTABLE = Path("/Applications/WeChat.app/Contents/MacOS/WeChat")
+# The scanner visits writable memory first and then read-only data as fallback.
+# Keep a finite bound so an unexpected Mach VM map can never leave the GUI hung.
 MEMORY_SCAN_TIMEOUT = 180.0
 
 
@@ -464,6 +466,10 @@ def extract_keys_mac(
         log(f"[*] 自动扫描微信进程 PID {pid} 内存（待覆盖 {len(pending_dbs)} 个库，无需手动操作微信）…")
         try:
             rc, stdout_text, stderr_text = run_privileged_command(
+                # Pass 1/2 cover writable memory where WeChat keeps loaded
+                # cipher contexts. The scanner's RO fallback spans multiple GB
+                # of mapped frameworks and is opt-in, not part of normal GUI
+                # extraction (it can exceed the authorization timeout).
                 [str(scanner), str(pid), *(str(p) for p in pending_dbs)],
                 on_line=log,
             )

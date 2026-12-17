@@ -158,6 +158,13 @@ def test_extract_keys_mac_blocks_when_sip_enabled_and_no_keys(
         keyscan_mac.extract_keys_mac(ds, tmp_path / "keys.json", use_legacy_seed=False, log=lambda _s: None)
 
 
+def test_mac_scanner_keeps_mach_vm_recursion_depth() -> None:
+    source = Path(keyscan_mac.__file__).with_name("scan_dbkey_mac.c").read_text(encoding="utf-8")
+    walker = source.split("static void walk_process_regions(", 1)[1].split("static int run_file_mode(", 1)[0]
+    assert "address += size;\n        depth = 0;" not in walker
+    assert "re-enters the same parent submap" in walker
+
+
 def test_run_privileged_command_handles_applescript_cancel(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(keyscan_mac.os, "geteuid", lambda: 501)
     monkeypatch.setattr(keyscan_mac, "_sudo_cached", lambda: False)
