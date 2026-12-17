@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import QProcess, QProcessEnvironment, Qt
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel,
                                QLineEdit, QPlainTextEdit, QProgressBar,
                                QVBoxLayout, QWidget)
@@ -30,17 +31,27 @@ class WizardPage(QWidget):
         mid = QHBoxLayout()
         mid.addStretch(1)
         card = QFrame(objectName="card")
-        card.setFixedWidth(560)
-        mid.addWidget(card)
+        card.setMinimumWidth(480)
+        card.setMaximumWidth(620)
+        mid.addWidget(card, 1)
         mid.addStretch(1)
         outer.addLayout(mid)
         outer.addStretch(2)
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(30, 26, 30, 26)
+        lay.setContentsMargins(32, 28, 32, 28)
         lay.setSpacing(12)
 
         top = QHBoxLayout()
-        top.setSpacing(8)
+        top.setSpacing(10)
+        icon_base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent.parent))
+        icon_path = icon_base / "assets" / "wechat_export.png"
+        if icon_path.is_file():
+            pm = QPixmap(str(icon_path))
+            if not pm.isNull():
+                logo = QLabel()
+                logo.setFixedSize(36, 36)
+                logo.setPixmap(pm.scaled(36, 36, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+                top.addWidget(logo)
         title = QLabel("欢迎使用 wxwatch")
         title.setStyleSheet("font-size:20px; font-weight:700;")
         ver = QLabel(f"v{__version__}", objectName="summaryPill")

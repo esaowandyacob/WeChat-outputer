@@ -21,6 +21,7 @@ hiddenimports = [
     "wxwatch.imagekey",
     "wxwatch.decryptor",
     "wxwatch.emoji",
+    "wxwatch.updater",
 ]
 for package in ("sqlcipher3", "zstandard", "Crypto", "fpdf", "PIL"):
     package_datas, package_binaries, package_hidden = collect_all(package)

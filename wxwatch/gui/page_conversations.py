@@ -1,8 +1,8 @@
 """会话页：左侧会话列表（可过滤），右侧聊天气泡视图。"""
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
-from PySide6.QtWidgets import (QHBoxLayout, QLabel, QLineEdit, QListWidget,
-                               QListWidgetItem, QPushButton, QSplitter,
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+                               QListWidgetItem, QPushButton, QSizePolicy, QSplitter,
                                QVBoxLayout, QWidget, QScrollArea)
 
 from wxwatch.gui.backend import fmt_ts, msg_preview
@@ -80,15 +80,20 @@ class ConversationsPage(QWidget):
         self._limit = 100
 
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setContentsMargins(20, 18, 20, 18)
         split = QSplitter()
+        split.setChildrenCollapsible(False)
+        split.setHandleWidth(10)
         lay.addWidget(split)
 
-        # 左：会话列表
-        left = QWidget()
+        # 左：会话列表卡片
+        left = QFrame(objectName="card")
+        left.setMinimumWidth(260)
         ll = QVBoxLayout(left)
-        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setContentsMargins(12, 12, 12, 12)
+        ll.setSpacing(10)
         row = QHBoxLayout()
+        row.setSpacing(8)
         self.filter_edit = QLineEdit(placeholderText="搜索会话名称…")
         self.filter_edit.setClearButtonEnabled(True)
         self.filter_edit.textChanged.connect(self._render_list)
@@ -103,13 +108,17 @@ class ConversationsPage(QWidget):
         ll.addWidget(self.list, 1)
         split.addWidget(left)
 
-        # 右：消息视图
-        right = QWidget()
+        # 右：消息视图卡片
+        right = QFrame(objectName="card")
+        right.setMinimumWidth(360)
         rl = QVBoxLayout(right)
-        rl.setContentsMargins(8, 0, 0, 0)
+        rl.setContentsMargins(14, 12, 14, 12)
+        rl.setSpacing(10)
         top = QHBoxLayout()
+        top.setSpacing(8)
         self.chat_title = QLabel("选择左侧会话查看消息")
-        self.chat_title.setStyleSheet("font-size:15px; font-weight:600;")
+        self.chat_title.setStyleSheet("font-size:15px; font-weight:700;")
+        self.chat_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.btn_more = make_button("加载更早", "secondary")
         self.btn_more.setVisible(False)
         self.btn_more.clicked.connect(self._load_more)
@@ -118,18 +127,20 @@ class ConversationsPage(QWidget):
         rl.addLayout(top)
         self.msg_area = QScrollArea(widgetResizable=True)
         self.msg_area.setStyleSheet(
-            "QScrollArea{background:#ECEFF4; border:1px solid #E5E8EF; border-radius:12px;}"
+            "QScrollArea{background:#EEF1F5; border:1px solid #E2E8F0; border-radius:10px;}"
         )
         self.msg_box = QWidget()
-        self.msg_box.setStyleSheet("background:#ECEFF4;")
+        self.msg_box.setStyleSheet("background:#EEF1F5;")
         self.msg_lay = QVBoxLayout(self.msg_box)
-        self.msg_lay.setContentsMargins(8, 12, 8, 12)
+        self.msg_lay.setContentsMargins(10, 12, 10, 12)
         self.msg_lay.setSpacing(4)
         self.msg_lay.addStretch(1)
         self.msg_area.setWidget(self.msg_box)
         rl.addWidget(self.msg_area, 1)
         split.addWidget(right)
-        split.setSizes([360, 880])
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 1)
+        split.setSizes([310, 690])
 
     # ---------- 数据 ----------
 
