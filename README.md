@@ -6,8 +6,8 @@
 
 | 系统 | 入口 | 能力 |
 | --- | --- | --- |
-| macOS | `python app.py` | 自动扫描进程内存采集密钥（按需回落 DTrace），导出 HTML / 纯文本 / PDF / SQLite |
-| Linux、Windows | `python main.py` | 从进程内存提取 SQLCipher 密钥，解析、监听、图形界面 |
+| macOS | `./run_gui.sh` 或 `python main.py gui`（兼容 `python app.py`） | 三端统一现代 PySide6 界面：自动扫描内存采集全部密钥（免手动点会话、支持 Touch ID 授权）、会话气泡、全文搜索、批量导出（HTML/TXT/CSV/JSON）、实时监听 |
+| Linux、Windows | `python main.py` | 从进程内存提取 SQLCipher 密钥，解析、监听、完整现代 PySide6 图形界面 |
 
 不支持旧版 Windows 微信 3.x（`WeChat Files/<wxid>/Msg`）。
 
@@ -26,11 +26,11 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -U pip
 python -m pip install -r requirements-macos.txt
-python -c "import tkinter, zstandard, sqlcipher3, Crypto, fpdf; print('依赖已就绪')"
-python app.py
+python -c "import PySide6, watchdog, zstandard, sqlcipher3, Crypto; print('依赖已就绪')"
+./run_gui.sh   # 或 python main.py gui / python app.py
 ```
 
-最后一行会打开标题为「微信聊天记录导出」的窗口。看到窗口就说明程序能跑。微信还没登录、还没采到密钥时，窗口里会提示下一步，这是正常的。
+最后一行会打开三端统一的现代 PySide6 主界面（首页总览、会话气泡、批量导出、消息查询、实时监听、运行日志）。微信还没登录或还没采到密钥时，会自动进入首次引导向导并提示下一步，这是正常的。如需回退旧版 Tkinter 导出器，可运行 `python app.py --legacy-tk`。
 
 确认测试也通过：
 
@@ -39,7 +39,7 @@ python -m pip install -r requirements-dev.txt
 python -m pytest -q
 ```
 
-不要在 macOS 上运行 `python main.py` 或 `./run_gui.sh`。前者会退出并告诉你改跑 `python app.py`，后者是 Linux 界面。
+macOS 上推荐直接运行 `./run_gui.sh`、`python main.py gui` 或 `python app.py`（三者均启动现代 PySide6 界面，且普通用户即可直接运行，仅在提取密钥时弹出一次原生系统管理员/Touch ID 授权）。
 
 不想装 Python 时，用打包好的 `WeChatExport.app`。构建命令：
 
@@ -57,8 +57,8 @@ Windows 安装包还没有。`wxwatch.spec` 只能在 Windows 上打出 exe。
 装不上依赖时：
 
 - `python3` 若是 python.org 安装的 3.10，pip 可能报 `CERTIFICATE_VERIFY_FAILED`。双击 `/Applications/Python 3.10/Install Certificates.command`。仍然失败就改用 Python 3.12 或 3.13。
-- 不要用 `requirements.txt` 当 macOS 的第一步。那个文件会再装 PySide6，体积大约 1GB，macOS 界面用不到。
-- 窗口能开、但图片或视频是空的：密钥页点「一键设置依赖」，它会补 ffmpeg。只有文字导出时可以先不装。
+- `requirements-macos.txt` 默认包含完整现代界面依赖（PySide6 + watchdog）；如仅需旧版轻量 Tkinter 导出器，可只装 `zstandard sqlcipher3 pycryptodome fpdf2` 并运行 `python app.py --legacy-tk`。
+- 如需导出语音转码或旧版 PDF/SQLite，可安装 `brew install ffmpeg`。只有文字与图片导出时可以先不装。
 
 ## 安装
 
@@ -88,11 +88,10 @@ python -m pip install -r requirements.txt
 
 ## macOS
 
-1. 在“系统设置 → 隐私与安全性 → 完全磁盘访问权限”中给 Terminal 或 Python 授权。
-2. DTrace 需要关闭 SIP：恢复模式终端执行 `csrutil disable` 后重启。程序不会改 SIP。
-3. 启动并登录微信，然后运行 `python app.py`。
-4. 点击“启动采集”。弹出密码框时输入一次开机密码，同一终端里短时间内会复用 sudo 缓存。程序会优先自动扫描微信进程内存（无需手动点开会话）；只有存在未覆盖的冷门分库时才会自动回落 DTrace 监听，并在缺口库集齐后立即提前结束。验证通过的密钥写入
-   `~/Library/Application Support/WeChatExport/wechat_cccryptor_keys.json`。
+1. 在“系统设置 → 隐私与安全性 → 完全磁盘访问权限”中给 Terminal / Python 或 `WeChatExport.app` 授权。
+2. 自动扫描微信进程内存需要关闭 SIP：恢复模式终端执行 `csrutil disable` 后重启。程序不会改 SIP；若已有有效密钥，不关 SIP 也能正常离线浏览与导出。
+3. 启动并登录微信，然后运行 `./run_gui.sh`（或 `python main.py gui` / `python app.py`）。
+4. 首次进入点击“开始扫描”（或在首页点击“重新提取密钥”）。程序会自动检测并迁移旧版 `~/Library/Application Support/WeChatExport/wechat_cccryptor_keys.json` 里的有效密钥；对缺失的分库自动弹出一次 macOS 原生管理员授权（支持 Touch ID / 密码）并主动扫描微信内存，**无需手动点开会话**，完成后统一保存至 `keys.json` 并反向同步旧版密钥文件。
 5. 选择会话后导出（可按起止时间段筛选，留空为全部，不存在或无消息的时间段自动跳过）。HTML 生成 `index.html` 和 `media/`，TXT 生成 `chat.txt`，
    PDF 生成 `chat.pdf`，SQLite 仅在点击“导出 SQLite”时生成 `chat.sqlite`。
    密钥页的“一键设置依赖”会安装缺失的 Python 包，并在没有 ffmpeg 时执行 `brew install ffmpeg`。

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""wxwatch - 微信 4.x (Linux / Windows) 消息解析与文件变化监听工具
+"""wxwatch - 微信 4.x (macOS / Windows / Linux) 消息解析与文件变化监听工具
 
-用法（Linux；Windows 见 README「Windows 使用」，命令一致、无需 sudo 但要管理员终端）：
-  sudo .venv/bin/python main.py extract-keys   # 一次性：从进程内存提取密钥（需 root）
+用法（macOS / Windows 无需 sudo；Linux 提密钥需 sudo）：
+  .venv/bin/python main.py extract-keys        # 一次性：从进程内存自动提取密钥
+  .venv/bin/python main.py gui                 # 启动现代 PySide6 图形界面（三端统一）
   .venv/bin/python main.py decrypt             # 全量解密所有数据库到 decrypted/
   .venv/bin/python main.py schema-dump         # 导出各库表结构（调试用）
   .venv/bin/python main.py parse               # 一次性全量解析到 output/
@@ -17,12 +18,23 @@ import os
 import sys
 from pathlib import Path
 
+def _runtime_data_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        if sys.platform == "darwin":
+            d = Path.home() / "Library" / "Application Support" / "WeChatExport"
+            d.mkdir(parents=True, exist_ok=True)
+            return d
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
 PROJECT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) \
     else Path(__file__).resolve().parent
-KEYS_FILE = PROJECT / "keys.json"
-MIRROR_DIR = PROJECT / "mirror"
-OUTPUT_DIR = PROJECT / "output"
-DECRYPTED_DIR = PROJECT / "decrypted"
+DATA_DIR = _runtime_data_dir()
+KEYS_FILE = DATA_DIR / "keys.json"
+MIRROR_DIR = DATA_DIR / "mirror"
+OUTPUT_DIR = DATA_DIR / "output"
+DECRYPTED_DIR = DATA_DIR / "decrypted"
 
 
 def find_db_storage() -> Path:
@@ -37,18 +49,36 @@ def find_db_storage() -> Path:
 
 
 def _keyscan_module():
-    """按平台返回密钥扫描模块（两个模块在对方平台上均可安全 import）。"""
+    """按平台返回密钥扫描模块（各模块在其他平台上均可安全 import）。"""
     if sys.platform == "win32":
         from wxwatch import keyscan_win
         return keyscan_win
+    if sys.platform == "darwin":
+        from wxwatch import keyscan_mac
+        return keyscan_mac
     from wxwatch import keyscan
     return keyscan
 
 
 def load_keys() -> dict:
+    if not KEYS_FILE.exists() and sys.platform == "darwin":
+        try:
+            from wxwatch.dataroot import locate_db_storage
+            from wxwatch.keyscan_mac import import_legacy_keys_mac
+
+            ds = locate_db_storage()
+            if ds is not None:
+                import_legacy_keys_mac(ds, KEYS_FILE)
+        except Exception:
+            pass
     if not KEYS_FILE.exists():
-        sys.exit("[ERR] 缺少 keys.json。先运行: sudo .venv/bin/python main.py extract-keys")
-    return json.loads(KEYS_FILE.read_text())
+        hint = (
+            ".venv/bin/python main.py extract-keys"
+            if sys.platform == "darwin"
+            else "sudo .venv/bin/python main.py extract-keys"
+        )
+        sys.exit(f"[ERR] 缺少 keys.json。先运行: {hint}")
+    return json.loads(KEYS_FILE.read_text(encoding="utf-8"))
 
 
 def make_decryptor(keys: dict):
@@ -76,6 +106,17 @@ def cmd_extract_keys(args):
 
         db_storage = Path(args.db_storage) if getattr(args, "db_storage", None) else find_db_storage()
         extract_keys_win(db_storage, KEYS_FILE)
+        return
+    if sys.platform == "darwin":
+        from wxwatch.keyscan_mac import extract_keys_mac
+
+        db_storage = Path(args.db_storage) if getattr(args, "db_storage", None) else find_db_storage()
+        try:
+            extract_keys_mac(db_storage, KEYS_FILE)
+        except (PermissionError, RuntimeError) as exc:
+            sys.exit(f"[ERR] {exc}")
+        from wxwatch.imagekey import _chown_user
+        _chown_user(KEYS_FILE)
         return
     from wxwatch.keyscan import extract_keys
 
@@ -138,29 +179,13 @@ def cmd_gui(_args):
 
 def cmd_extract_image_key(_args):
     """提取 V2 图片密钥：全平台优先从本机 kvcomm 离线推导（免提权、无需看图），未命中再回落内存扫描。"""
-    if sys.platform == "darwin":
-        from wxwatch.imagekey import capture_image_key_macos
-        from cccryptor_probe import detect_wechat
-        from read_wechat_conversation import WeChatReader
-
-        status = detect_wechat()
-        if not status.running or status.pid is None:
-            sys.exit("[ERR] 请先启动并登录微信，再重试提取图片密钥")
-        root = WeChatReader().catalog().account_root
-        if root is None:
-            sys.exit("[ERR] 未找到微信数据目录")
-        print("[*] 先按本机微信配置离线推导图片密钥；推导失败时再扫描内存（需全屏查看图片）")
-        found = capture_image_key_macos(status.pid, root, on_status=print)
-        if not found:
-            sys.exit("[ERR] 未采到图片密钥")
-        return
     from wxwatch.imagekey import ensure_image_key_offline, extract_image_key
 
     ds = find_db_storage()
     derived = ensure_image_key_offline(ds.parent, log=print)
     if derived:
         return
-    if sys.platform == "win32":
+    if sys.platform in ("win32", "darwin"):
         sys.exit("[ERR] 未能从本机微信配置（kvcomm / cdncomm）离线推导出图片密钥（可能尚未收到 V2 图片或缺少相关配置缓存）。")
     if os.geteuid() != 0:
         sys.exit("[ERR] 离线推导未命中；回落进程内存扫描需要 root：\n"
@@ -171,8 +196,8 @@ def cmd_extract_image_key(_args):
 
 def cmd_watch_image_key(_args):
     """图片密钥自动抓取守护：监听 ImageUtils 缓存目录，微信一旦解码新图立即扫内存。"""
-    if sys.platform == "win32":
-        sys.exit("[ERR] watch-image-key 目前仅支持 Linux")
+    if sys.platform != "linux":
+        sys.exit("[ERR] watch-image-key 仅支持 Linux（macOS / Windows 已支持从本机配置离线推导图片密钥）")
     if os.geteuid() != 0:
         sys.exit("[ERR] 需要 root：sudo .venv/bin/python main.py watch-image-key")
     from wxwatch.imagekey import watch_and_extract
@@ -229,10 +254,23 @@ def cmd_status(_args):
         print("  未找到微信 4.x 的 db_storage")
         return
     print("[密钥]")
+    if sys.platform == "darwin":
+        from wxwatch.keyscan_mac import get_sip_status, import_legacy_keys_mac
+        sip_off, sip_detail = get_sip_status()
+        print(f"  SIP 状态: {'已关闭 ✅' if sip_off else ('开启 ⚠️（扫描内存前需关闭）' if sip_off is False else sip_detail)}")
+        if not KEYS_FILE.exists():
+            imported = import_legacy_keys_mac(ds, KEYS_FILE)
+            if imported:
+                print(f"  已自动迁移旧版密钥: {len(imported)} 个库 → {KEYS_FILE}")
     if not KEYS_FILE.exists():
-        print("  keys.json 不存在 → 需要一次性提取: sudo .venv/bin/python main.py extract-keys")
+        hint = (
+            ".venv/bin/python main.py extract-keys"
+            if sys.platform in ("darwin", "win32")
+            else "sudo .venv/bin/python main.py extract-keys"
+        )
+        print(f"  keys.json 不存在 → 需要一次性提取: {hint}")
         return
-    keys = json.loads(KEYS_FILE.read_text())
+    keys = json.loads(KEYS_FILE.read_text(encoding="utf-8"))
     print(f"  keys.json: {len(keys)} 个密钥")
     from wxwatch.decryptor import Decryptor
 
@@ -248,12 +286,15 @@ def cmd_status(_args):
     if bad == 0:
         print(f"  校验: {ok} 个库全部通过 ✅  可以直接 parse / watch / gui（纯磁盘，不读内存）")
     else:
-        print(f"  校验: {ok} 通过 / {bad} 失败 ⚠️  密钥可能已变化，重新提取: sudo .venv/bin/python main.py extract-keys")
+        hint = (
+            ".venv/bin/python main.py extract-keys"
+            if sys.platform in ("darwin", "win32")
+            else "sudo .venv/bin/python main.py extract-keys"
+        )
+        print(f"  校验: {ok} 通过 / {bad} 失败 ⚠️  密钥可能已变化，重新提取: {hint}")
 
 
 def main():
-    if sys.platform == "darwin":
-        sys.exit("macOS 请运行 python app.py。main.py 是 Linux / Windows 入口。")
     # Windows 无控制台（console=False）打包模式下 sys.stdout / sys.stderr 可能为 None，
     # 兜底重定向到 os.devnull，避免 print()/flush() 抛 AttributeError；
     # GUI 通过 QProcess 管道拉起子进程时流有效，强制行缓冲与 UTF-8 容错。
@@ -271,7 +312,7 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     p_keys = sub.add_parser("extract-keys",
-                            help="从微信进程内存提取密钥（Linux 需 sudo / Windows 需管理员）")
+                            help="从微信进程内存自动提取密钥（macOS 弹窗授权 / Windows 管理员 / Linux sudo）")
     p_keys.add_argument("--db-storage", help="微信 db_storage 目录（默认自动检测）")
     for name in ("decrypt", "schema-dump", "parse", "watch", "status"):
         sub.add_parser(name)
@@ -284,9 +325,10 @@ def main():
                            help="收集历史图片/视频/文件，按会话分目录")
     p_col.add_argument("--out", required=True, type=Path, help="输出目录")
     p_col.add_argument("--copy", action="store_true", help="复制而非硬链接（默认）")
-    argv = sys.argv[1:]
+    # macOS Finder 双击 .app 会传入 -psn_* 参数，过滤掉避免 argparse 报错
+    argv = [a for a in sys.argv[1:] if not a.startswith("-psn_")]
     if getattr(sys, "frozen", False) and not argv:
-        argv = ["gui"]  # 双击打包的 exe（无参数）→ 直接启动 GUI，而不是打印用法退出
+        argv = ["gui"]  # 双击打包程序（无参数）→ 直接启动 GUI，而不是打印用法退出
     args = ap.parse_args(argv)
     {
         "extract-keys": cmd_extract_keys,

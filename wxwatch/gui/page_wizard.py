@@ -1,7 +1,9 @@
 """入口向导：无有效密钥时的一页式首次设置。
 
-流程：确认/手动选择微信数据目录 → 开始扫描（extract-keys → parse）→ 进入主界面。
-本程序需 root 运行（sudo ./run_gui.sh 会自动提权），全程无密码输入。
+流程：确认/手动选择微信数据目录 → 开始扫描（extract-keys → extract-image-key → parse）→ 进入主界面。
+- macOS：自动扫描微信内存（无需手动点开会话），按需弹出一次系统管理员/Touch ID 授权。
+- Windows：右键以管理员身份运行后直接扫内存。
+- Linux：./run_gui.sh 自动提权后扫内存。
 """
 
 import sys
@@ -16,6 +18,7 @@ from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel,
 from wxwatch import __version__
 from wxwatch.gui.backend import cli_invocation
 from wxwatch.gui.page_home import check_db_storage, detect_db_storage
+from wxwatch.gui.privilege import mac_sip_status_safe
 from wxwatch.gui.widgets import make_button, make_step_badge
 
 
@@ -59,10 +62,29 @@ class WizardPage(QWidget):
         top.addWidget(ver)
         top.addStretch(1)
         lay.addLayout(top)
-        sub = QLabel("未检测到有效密钥。将自动从运行中的微信进程提取数据库与图片密钥并解析聊天记录。")
+        if sys.platform == "darwin":
+            sub_text = (
+                "未检测到有效密钥。将自动扫描运行中的微信进程内存提取数据库密钥"
+                "（无需手动点开会话，按需弹出一次系统管理员/Touch ID 授权），"
+                "并离线推导图片密钥、解析全部聊天记录。"
+            )
+        else:
+            sub_text = "未检测到有效密钥。将自动从运行中的微信进程提取数据库与图片密钥并解析聊天记录。"
+        sub = QLabel(sub_text)
         sub.setProperty("muted", True)
         sub.setWordWrap(True)
         lay.addWidget(sub)
+
+        if sys.platform == "darwin":
+            sip_disabled, _ = mac_sip_status_safe()
+            if sip_disabled is False:
+                sip_warn = QLabel(
+                    "⚠️ 检测到 macOS SIP 当前处于开启状态，系统会阻止读取微信进程内存。"
+                    "请在恢复模式终端执行 csrutil disable 并重启后再点击「开始扫描」。"
+                )
+                sip_warn.setStyleSheet("color:#D97706; font-size:12px;")
+                sip_warn.setWordWrap(True)
+                lay.addWidget(sip_warn)
 
         # ① 数据目录
         s1 = QHBoxLayout()
@@ -80,8 +102,12 @@ class WizardPage(QWidget):
         dr = QHBoxLayout(self.dir_row)
         dr.setContentsMargins(0, 0, 0, 0)
         self.dir_edit = QLineEdit()
-        self.dir_edit.setPlaceholderText(
-            "db_storage 目录，如 ~/Documents/xwechat_files/wxid_xxx/db_storage")
+        placeholder = (
+            "db_storage 目录，如 ~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_xxx/db_storage"
+            if sys.platform == "darwin"
+            else "db_storage 目录，如 ~/Documents/xwechat_files/wxid_xxx/db_storage"
+        )
+        self.dir_edit.setPlaceholderText(placeholder)
         btn_browse = make_button("浏览…", "secondary")
         btn_browse.clicked.connect(self._browse)
         dr.addWidget(self.dir_edit, 1)
@@ -132,9 +158,17 @@ class WizardPage(QWidget):
         self.dir_row.setVisible(True)
 
     def _browse(self):
+        if sys.platform == "darwin":
+            default_root = (
+                Path.home() / "Library" / "Containers" / "com.tencent.xinWeChat"
+                / "Data" / "Documents" / "xwechat_files"
+            )
+            if not default_root.exists():
+                default_root = Path.home() / "Documents"
+        else:
+            default_root = Path.home() / "Documents" / "xwechat_files"
         d = QFileDialog.getExistingDirectory(
-            self, "选择 db_storage 目录",
-            str(Path.home() / "Documents" / "xwechat_files"))
+            self, "选择 db_storage 目录", str(default_root))
         if d:
             self.dir_edit.setText(d)
 
@@ -225,7 +259,12 @@ class WizardPage(QWidget):
                 return
             self._queue.clear()
             self._set_busy(False)
-            priv = "以管理员身份运行" if sys.platform == "win32" else "以 root 运行"
+            if sys.platform == "win32":
+                priv = "以管理员身份运行"
+            elif sys.platform == "darwin":
+                priv = "已关闭 SIP 并通过管理员授权"
+            else:
+                priv = "以 root 运行"
             self.status.setText(
                 f"❌ 执行失败（退出码 {code}）。请确认{priv}、微信已登录。")
             self.status.setStyleSheet("color:#E64545;")

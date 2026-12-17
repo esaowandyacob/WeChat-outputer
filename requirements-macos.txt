@@ -1,8 +1,11 @@
-# macOS 导出界面（python app.py）需要的包。界面本身用系统 Tkinter。
-# 不安装 PySide6 和 watchdog：前者只给 Linux / Windows 界面，大约 1GB。
-# 要跑测试再装 requirements-dev.txt。
+# macOS 完整现代界面（PySide6，与 Windows / Linux 功能完全一致）所需依赖。
+# 安装：pip install -r requirements-macos.txt
+# 若仅需轻量旧版 Tkinter 界面（python app.py --legacy-tk），可不装 PySide6 与 watchdog。
 
 zstandard>=0.23.0
 sqlcipher3>=0.6.2
 pycryptodome>=3.20
+watchdog>=4.0
+Pillow>=10.0
 fpdf2>=2.7.9
+PySide6>=6.6

@@ -1,9 +1,8 @@
 """GUI 提取密钥的平台分发与权限检测。
 
-GUI 一律以提权身份运行（Linux: sudo ./run_gui.sh 自动提权；Windows: 右键
-「以管理员身份运行」），因此本模块没有任何密码弹窗/密码保存逻辑：
-Windows 下用 IsUserAnAdmin 检测权限后在 GUI 进程内直接调用 keyscan_win 提取；
-Linux 下子进程本来就是 root，直接执行。
+- Windows：右键「以管理员身份运行」后，在 GUI 内调用 keyscan_win 直接提取；
+- Linux：sudo ./run_gui.sh 提权后，子进程直接运行 keyscan；
+- macOS：普通用户启动 GUI，由 keyscan_mac 自动检测 SIP 并在需要时弹出原生管理员/Touch ID 授权框。
 """
 
 from __future__ import annotations
@@ -61,6 +60,8 @@ def find_wechat_pid_safe() -> int | None:
     try:
         if sys.platform == "win32":
             from wxwatch.keyscan_win import find_wechat_pid
+        elif sys.platform == "darwin":
+            from wxwatch.keyscan_mac import find_wechat_pid
         else:
             from wxwatch.keyscan import find_wechat_pid
         with contextlib.redirect_stdout(io.StringIO()):
@@ -69,13 +70,31 @@ def find_wechat_pid_safe() -> int | None:
         return None
 
 
+def mac_sip_status_safe() -> tuple[bool | None, str]:
+    """macOS SIP 状态检测（非 macOS 返回 (None, '')，不抛异常）。"""
+    if sys.platform != "darwin":
+        return None, ""
+    try:
+        from wxwatch.keyscan_mac import get_sip_status
+        return get_sip_status()
+    except Exception:
+        return None, ""
+
+
 def extract_keys_gui(db_storage: Path, out_file: Path,
                      log_cb: Callable[[str], None]) -> bool:
-    """Windows 下在 GUI 进程内提取密钥（GUI 需已以管理员身份运行）。
+    """Windows / macOS 下在进程内直接提取密钥。
 
-    返回 True 表示提取成功。仅 Windows 使用；Linux 请走 sudo 子进程。
-    注意：扫描期间阻塞调用线程，GUI 会短暂无响应（一次性操作，可接受）。
+    返回 True 表示提取成功。Linux 请走 sudo 子进程。
     """
+    if sys.platform == "darwin":
+        from wxwatch.keyscan_mac import extract_keys_mac
+        try:
+            extract_keys_mac(db_storage, out_file, log=log_cb)
+        except Exception as e:
+            log_cb(f"[ERR] 提取失败: {e}")
+            return False
+        return True
     if not is_admin():
         log_cb("[ERR] 当前不是管理员权限，无法读取微信进程内存。")
         log_cb("      请退出本程序，右键「以管理员身份运行」后重试。")

@@ -10,15 +10,29 @@ from pathlib import Path
 from wxwatch.decryptor import Decryptor, mute_c_stderr
 from wxwatch.parser import Parser
 
-if getattr(sys, "frozen", False):
-    # PyInstaller 打包：keys.json/config.json/mirror/output 一律放 exe 旁边
-    PROJECT = Path(sys.executable).resolve().parent
-else:
-    PROJECT = Path(__file__).resolve().parent.parent.parent
-KEYS_FILE = PROJECT / "keys.json"
-CONFIG_FILE = PROJECT / "config.json"
-MIRROR_DIR = PROJECT / "mirror"
-OUTPUT_DIR = PROJECT / "output"
+def _runtime_data_dir() -> Path:
+    """运行产物目录（keys.json / config.json / mirror / output）。
+
+    - 源码运行：项目根目录；
+    - Windows / Linux 冻结包：可执行文件同级目录；
+    - macOS 冻结 .app：~/Library/Application Support/WeChatExport（避免写入只读 .app）。
+    """
+    if getattr(sys, "frozen", False):
+        if sys.platform == "darwin":
+            d = Path.home() / "Library" / "Application Support" / "WeChatExport"
+            d.mkdir(parents=True, exist_ok=True)
+            return d
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent.parent
+
+
+PROJECT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) \
+    else Path(__file__).resolve().parent.parent.parent
+DATA_DIR = _runtime_data_dir()
+KEYS_FILE = DATA_DIR / "keys.json"
+CONFIG_FILE = DATA_DIR / "config.json"
+MIRROR_DIR = DATA_DIR / "mirror"
+OUTPUT_DIR = DATA_DIR / "output"
 THUMB_CACHE = OUTPUT_DIR / ".thumbcache"
 EMOJI_CACHE = OUTPUT_DIR / ".emojicache"
 AVATAR_CACHE = OUTPUT_DIR / ".avatarcache"
@@ -42,15 +56,27 @@ def cli_invocation(args: list[str]) -> tuple[str, list[str]]:
 
 class Backend:
     def __init__(self, db_storage: Path | None = None):
-        if not KEYS_FILE.exists():
-            raise RuntimeError("缺少 keys.json，请先运行: sudo .venv/bin/python main.py extract-keys")
-        keys = json.loads(KEYS_FILE.read_text())
         if db_storage is None:
             from wxwatch.dataroot import locate_db_storage
 
             db_storage = locate_db_storage()
             if db_storage is None:
                 raise RuntimeError("未找到微信 4.x 数据目录 db_storage")
+        if not KEYS_FILE.exists() and sys.platform == "darwin":
+            try:
+                from wxwatch.keyscan_mac import import_legacy_keys_mac
+
+                import_legacy_keys_mac(db_storage, KEYS_FILE)
+            except Exception:
+                pass
+        if not KEYS_FILE.exists():
+            hint = (
+                ".venv/bin/python main.py extract-keys"
+                if sys.platform == "darwin"
+                else "sudo .venv/bin/python main.py extract-keys"
+            )
+            raise RuntimeError(f"缺少 keys.json，请先运行: {hint}")
+        keys = json.loads(KEYS_FILE.read_text(encoding="utf-8"))
         self.db_storage = db_storage
         self.dec = Decryptor(db_storage, keys, MIRROR_DIR)
         self.parser = Parser(self.dec, db_storage.parent)

@@ -625,32 +625,25 @@ def scan_memory_keys_macos(
     on_status: Callable[[str], object] | None = None,
     timeout: float = MEMORY_SCAN_TIMEOUT,
 ) -> CaptureResult:
+    from wxwatch.keyscan_mac import run_privileged_command
+
     started = time.monotonic()
-    credential_error = ensure_sudo_credentials()
-    if credential_error:
-        return CaptureResult((), (), 0.0, None, credential_error)
     try:
         scanner = build_db_key_scanner()
     except (OSError, CaptureError) as exc:
         return CaptureResult((), (), time.monotonic() - started, None, redact_output(str(exc)))
     targets = _normalize_target_databases(target_databases)
-    command = ["sudo", "-n", str(scanner), str(int(pid)), *(str(item) for item in targets)]
+    command = [str(scanner), str(int(pid)), *(str(item) for item in targets)]
     _notify(on_status, "正在自动扫描微信进程内存，无需手动操作微信…")
     try:
-        completed = subprocess.run(
+        returncode, stdout, stderr = run_privileged_command(
             command,
-            capture_output=True,
-            stdin=subprocess.DEVNULL,
             timeout=timeout,
-            check=False,
+            on_line=lambda line: _notify(on_status, line),
         )
-    except subprocess.TimeoutExpired:
-        return CaptureResult((), (), time.monotonic() - started, None, "内存扫描超时")
-    except OSError as exc:
+    except (PermissionError, RuntimeError, OSError) as exc:
         return CaptureResult((), (), time.monotonic() - started, None, redact_output(str(exc)))
 
-    stdout = completed.stdout.decode(errors="replace") if isinstance(completed.stdout, bytes) else str(completed.stdout or "")
-    stderr = completed.stderr.decode(errors="replace") if isinstance(completed.stderr, bytes) else str(completed.stderr or "")
     candidates: list[str] = []
     seen: set[str] = set()
     validated_records: list[KeyRecord] = []
@@ -684,9 +677,9 @@ def scan_memory_keys_macos(
     detail = redact_output(stderr.strip())
     # 退出码 0=找到候选，3=正常扫完但未命中；其余视为错误（如 task_for_pid 失败）。
     error = None
-    if completed.returncode not in (0, 3):
-        error = detail or f"内存扫描器退出码 {completed.returncode}"
-    return CaptureResult(tuple(candidates), tuple(validated_records), elapsed, completed.returncode, error)
+    if returncode not in (0, 3):
+        error = detail or f"内存扫描器退出码 {returncode}"
+    return CaptureResult(tuple(candidates), tuple(validated_records), elapsed, returncode, error)
 
 
 # 合并多次采集（如内存扫描 + DTrace 兜底）的结果，保留按 key 去重后的记录。

@@ -40,10 +40,19 @@ def build_stylesheet() -> str:
     chevron_url = _qss_url(icon_path("chevron_down.svg"))
     check_rule = f'image: url("{check_url}");' if icon_path("check.svg").is_file() else ""
     chevron_rule = f'image: url("{chevron_url}");' if icon_path("chevron_down.svg").is_file() else ""
+    if sys.platform == "darwin":
+        font_stack = (
+            '"PingFang SC", "SF Pro Text", "Helvetica Neue", '
+            '"Hiragino Sans GB", "Apple Color Emoji", sans-serif'
+        )
+    else:
+        font_stack = (
+            '"Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", '
+            '"Segoe UI", "Segoe UI Emoji", "Apple Color Emoji", sans-serif'
+        )
     return f"""
 * {{
-  font-family: "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC",
-               "Segoe UI", "Segoe UI Emoji", "Apple Color Emoji", sans-serif;
+  font-family: {font_stack};
 }}
 QMainWindow, QWidget {{
   background: {BG};

@@ -1785,15 +1785,31 @@ class WeChatExportApp(tk.Tk):
 
 
 # 启动桌面应用主循环。
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     # 进程模式用 spawn 启动子进程。打包成单文件程序后必须先调用它，否则子进程会再开一个界面。
     import multiprocessing
 
     multiprocessing.freeze_support()
+    args = list(sys.argv[1:] if argv is None else argv)
+    use_legacy_tk = "--legacy-tk" in args
+    if not use_legacy_tk:
+        try:
+            from wxwatch.gui.app import run as run_modern_gui
+        except ImportError:
+            if sys.platform != "darwin":
+                print(
+                    "请先安装图形界面依赖（pip install -r requirements.txt），"
+                    "然后运行：python main.py gui",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2)
+        else:
+            run_modern_gui()
+            return
     if sys.platform != "darwin":
         print(
-            "macOS 导出界面只在 Mac 上运行。\n"
-            "Linux / Windows 请运行：python main.py gui",
+            "旧版 Tkinter 界面只在 Mac 上运行。\n"
+            "请运行：python main.py gui",
             file=sys.stderr,
         )
         raise SystemExit(2)

@@ -1,20 +1,26 @@
-/* 从 macOS 微信进程的可读写内存中主动扫描 SQLCipher 4 数据库密钥。
+/* 从 macOS 微信进程内存中主动扫描 SQLCipher 4 数据库密钥。
  *
- * 需要 root 且关闭 SIP（与 DTrace / scan_imgkey_mac 相同的前提）。
- * 支持四类来源，互为补充：
- *   1. 固定 32 字节异或掩码盖住的 x'<64hex>[32hex]' 记录（微信 4.x 新格式）
+ * 需要 root（或管理员授权）且关闭 SIP。
+ * 支持五重策略，互为补充：
+ *   1. 固定 32 字节异或掩码盖住的 x'<64hex>[32hex]' 记录（微信 4.x 新格式，含 5 字节 O(1) 预筛）
  *   2. 明文 x'<64hex>[32hex]' 记录（微信 4.0 / 旧版 WCDB）
  *   3. 按目标数据库的 16 字节 salt 搜索内存邻域中的 32 字节原始密钥（含 1 跳指针）
  *   4. Pass 2 指针追踪：针对未解库，按 Pass 1 记下的 salt 虚拟地址反查引用它的
  *      SQLCipher codec_ctx，再追踪 1~2 跳指针（cipher_ctx -> key）并用 page-1
  *      HMAC-SHA512 直接校验。
+ *   5. Pass 3 只读数据区兜底：若仍有未解库，补扫可读非执行（RO 非代码）段。
+ *
+ * 容错与防漏扫：
+ *   - 使用 2MB 分块；单块读取遇坏页/守卫页失败时自动降级为 64KB 子块继续读，不丢弃整段堆内存。
+ *   - 推进到下一段区域后重置 submap depth，防止越过 submap 边界漏扫。
+ *   - 单段上限放宽至 2GB。
  *
  * 用法：
  *   scan_dbkey_mac <pid> [db_path ...]
  *   scan_dbkey_mac --file <dump_path> [db_path ...]   (仅供离线自测)
  * 输出：
- *   WXMEM <64位小写十六进制密钥>
- * 仅输出通过校验（或无目标库时的格式匹配）的密钥；不打印内存原始内容。
+ *   stdout: WXMEM <64位小写十六进制密钥>
+ *   stderr: 脱敏进度与错误信息（绝不打印密钥或内存原始内容）
  */
 
 #include <CommonCrypto/CommonCryptor.h>
@@ -33,13 +39,15 @@
 #define HMAC_SIZE 64
 #define KEY_SIZE 32
 #define MAX_RECORD 195
-#define CHUNK_SIZE (16 * 1024 * 1024)
+#define CHUNK_SIZE (2 * 1024 * 1024)
+#define SUB_CHUNK_SIZE (64 * 1024)
 #define CHUNK_OVERLAP 2048
-#define MAX_REGION_SIZE (512ULL * 1024 * 1024)
+#define MAX_REGION_SIZE (2ULL * 1024 * 1024 * 1024)
 #define SALT_WINDOW 512
 #define MAX_SEEN_KEYS 4096
 #define MAX_SALT_HITS_PER_TARGET 32
 #define MAX_VISITED_PTRS 8192
+#define PROGRESS_STEP_BYTES (128ULL * 1024 * 1024)
 
 static const uint8_t CIPHER_XOR_MASK[32] = {
     0xd2, 0xc7, 0x44, 0x24, 0x58, 0x02, 0x00, 0x00,
@@ -47,6 +55,32 @@ static const uint8_t CIPHER_XOR_MASK[32] = {
     0x45, 0x00, 0x48, 0x84, 0x4c, 0x24, 0x48, 0x48,
     0x89, 0x44, 0x25, 0x40, 0x48, 0x58, 0x4c, 0x24,
 };
+
+static uint8_t HEX_LUT[256];
+static int8_t HEX_VAL_LUT[256];
+static uint8_t ROT_MASK[32][MAX_RECORD + 32];
+
+static void init_tables(void) {
+    memset(HEX_LUT, 0, sizeof(HEX_LUT));
+    memset(HEX_VAL_LUT, -1, sizeof(HEX_VAL_LUT));
+    for (int c = '0'; c <= '9'; c++) {
+        HEX_LUT[c] = 1;
+        HEX_VAL_LUT[c] = (int8_t)(c - '0');
+    }
+    for (int c = 'a'; c <= 'f'; c++) {
+        HEX_LUT[c] = 1;
+        HEX_VAL_LUT[c] = (int8_t)(10 + (c - 'a'));
+    }
+    for (int c = 'A'; c <= 'F'; c++) {
+        HEX_LUT[c] = 1;
+        HEX_VAL_LUT[c] = (int8_t)(10 + (c - 'A'));
+    }
+    for (size_t phase = 0; phase < 32; phase++) {
+        for (size_t i = 0; i < MAX_RECORD + 32; i++) {
+            ROT_MASK[phase][i] = CIPHER_XOR_MASK[(phase + i) & 31];
+        }
+    }
+}
 
 typedef struct {
     uint8_t page[PAGE_SIZE_SC4];
@@ -69,21 +103,10 @@ typedef struct {
     size_t count;
 } PtrSet;
 
-static int is_hex_byte(uint8_t v) {
-    return (v >= '0' && v <= '9') || (v >= 'a' && v <= 'f') || (v >= 'A' && v <= 'F');
-}
-
-static int hex_val(uint8_t v) {
-    if (v >= '0' && v <= '9') return v - '0';
-    if (v >= 'a' && v <= 'f') return 10 + (v - 'a');
-    if (v >= 'A' && v <= 'F') return 10 + (v - 'A');
-    return -1;
-}
-
 static int parse_hex_bytes(const uint8_t *src, size_t byte_len, uint8_t *out) {
     for (size_t i = 0; i < byte_len; i++) {
-        int hi = hex_val(src[i * 2]);
-        int lo = hex_val(src[i * 2 + 1]);
+        int hi = HEX_VAL_LUT[src[i * 2]];
+        int lo = HEX_VAL_LUT[src[i * 2 + 1]];
         if (hi < 0 || lo < 0) return 0;
         out[i] = (uint8_t)((hi << 4) | lo);
     }
@@ -161,6 +184,14 @@ static void emit_key(KeySet *emitted, const uint8_t key[KEY_SIZE]) {
     fflush(stdout);
 }
 
+static size_t count_solved_targets(const DbTarget *targets, size_t count) {
+    size_t solved = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (targets[i].solved) solved++;
+    }
+    return solved;
+}
+
 static int verify_and_mark_all(
     const uint8_t key[KEY_SIZE],
     DbTarget *targets,
@@ -195,6 +226,7 @@ static void check_and_emit_candidate(
     }
     int matched = 0;
     for (size_t i = 0; i < target_count; i++) {
+        if (targets[i].solved) continue;
         if (verify_target(&targets[i], key)) {
             targets[i].solved = 1;
             matched = 1;
@@ -220,7 +252,7 @@ static void accept_decoded_record(
     size_t run_len = len - 3;
     if (run_len < 64 || run_len > 192) return;
     for (size_t i = 0; i < run_len; i++) {
-        if (!is_hex_byte(run[i])) return;
+        if (!HEX_LUT[run[i]]) return;
     }
 
     size_t starts[16];
@@ -248,7 +280,7 @@ static void accept_decoded_record(
                 for (size_t t = 0; t < target_count; t++) {
                     if (memcmp(targets[t].salt, salt, SALT_SIZE) == 0) {
                         handled = 1;
-                        if (verify_target(&targets[t], key)) {
+                        if (!targets[t].solved && verify_target(&targets[t], key)) {
                             targets[t].solved = 1;
                             emit_key(emitted, key);
                         }
@@ -269,8 +301,11 @@ static void scan_plaintext_records(
     size_t target_count,
     KeySet *emitted
 ) {
-    for (size_t i = 0; i + 67 <= n; i++) {
+    if (n < 67) return;
+    size_t limit = n - 66;
+    for (size_t i = 0; i < limit; i++) {
         if ((buf[i] != 'x' && buf[i] != 'X') || buf[i + 1] != '\'') continue;
+        if (!HEX_LUT[buf[i + 2]] || !HEX_LUT[buf[i + 3]] || !HEX_LUT[buf[i + 65]]) continue;
         size_t max_len = n - i;
         if (max_len > MAX_RECORD) max_len = MAX_RECORD;
         size_t length = 2;
@@ -282,7 +317,7 @@ static void scan_plaintext_records(
                 }
                 break;
             }
-            if (!is_hex_byte(v)) break;
+            if (!HEX_LUT[v]) break;
             length++;
         }
     }
@@ -295,18 +330,34 @@ static void scan_masked_records(
     size_t target_count,
     KeySet *emitted
 ) {
+    if (n < 67) return;
     uint8_t decoded[MAX_RECORD];
+    size_t limit = n - 66;
     for (size_t phase = 0; phase < 32; phase++) {
-        uint8_t p0 = (uint8_t)('x' ^ CIPHER_XOR_MASK[phase]);
-        uint8_t p1 = (uint8_t)('\'' ^ CIPHER_XOR_MASK[(phase + 1) & 31]);
-        for (size_t i = 0; i + 67 <= n; i++) {
+        const uint8_t *rot = ROT_MASK[phase];
+        uint8_t p0 = (uint8_t)('x' ^ rot[0]);
+        uint8_t p1 = (uint8_t)('\'' ^ rot[1]);
+        uint8_t r2 = rot[2];
+        uint8_t r3 = rot[3];
+        uint8_t r4 = rot[4];
+        uint8_t r5 = rot[5];
+        uint8_t r65 = rot[65];
+        for (size_t i = 0; i < limit; i++) {
             if (buf[i] != p0 || buf[i + 1] != p1) continue;
+            /* O(1) 5 字节 hex 预筛，过滤 99.99%+ 误命中 */
+            if (!HEX_LUT[buf[i + 2] ^ r2]
+                || !HEX_LUT[buf[i + 3] ^ r3]
+                || !HEX_LUT[buf[i + 4] ^ r4]
+                || !HEX_LUT[buf[i + 5] ^ r5]
+                || !HEX_LUT[buf[i + 65] ^ r65]) {
+                continue;
+            }
             size_t max_len = n - i;
             if (max_len > MAX_RECORD) max_len = MAX_RECORD;
             decoded[0] = 'x';
             decoded[1] = '\'';
             for (size_t len = 2; len < max_len; len++) {
-                uint8_t v = (uint8_t)(buf[i + len] ^ CIPHER_XOR_MASK[(phase + len) & 31]);
+                uint8_t v = (uint8_t)(buf[i + len] ^ rot[len]);
                 decoded[len] = v;
                 if (v == '\'') {
                     if (len >= 66) {
@@ -314,7 +365,7 @@ static void scan_masked_records(
                     }
                     break;
                 }
-                if (!is_hex_byte(v)) break;
+                if (!HEX_LUT[v]) break;
             }
         }
     }
@@ -363,7 +414,6 @@ static void test_ptr_for_target(
     }
 
     if (depth <= 0 || got < 16) return;
-    /* 也检查该结构体内部的 32 字节对齐片段及二级指针（cipher_ctx -> key）。 */
     for (size_t off = 8; off + KEY_SIZE <= (size_t)got; off += 8) {
         if (!key_is_trivial(block + off) && verify_target(target, block + off)) {
             target->solved = 1;
@@ -403,7 +453,6 @@ static void scan_salt_neighborhoods(
             }
             size_t win_start = (i > SALT_WINDOW) ? (i - SALT_WINDOW) : 0;
             size_t win_end = (i + SALT_SIZE + SALT_WINDOW <= n) ? (i + SALT_SIZE + SALT_WINDOW) : n;
-            /* 8 字节对齐扫邻域直接存储的 32 字节 raw key。 */
             for (size_t off = (win_start + 7) & ~(size_t)7; off + KEY_SIZE <= win_end; off += 8) {
                 if (key_is_trivial(buf + off)) continue;
                 if (verify_target(&targets[t], buf + off)) {
@@ -413,7 +462,6 @@ static void scan_salt_neighborhoods(
                     break;
                 }
             }
-            /* 若仍在进程扫描模式下未解，检查邻域内 1 跳指针。 */
             if (!targets[t].solved && task != MACH_PORT_NULL) {
                 for (size_t off = (win_start + 7) & ~(size_t)7; off + 8 <= win_end && !targets[t].solved; off += 8) {
                     uint64_t p = read_u64_le(buf + off);
@@ -451,7 +499,6 @@ static void scan_pointer_refs_in_chunk(
                 }
             }
             if (!hit) continue;
-            /* 找到持有 kdf_salt 指针的 codec_ctx，追踪其前后字段中的 cipher_ctx -> key。 */
             size_t w0 = (i > 128) ? ((i - 128) & ~(size_t)7) : 0;
             size_t w1 = (i + 256 <= limit) ? (i + 256) : limit;
             for (size_t off = w0; off + 8 <= w1 && !targets[t].solved; off += 8) {
@@ -514,17 +561,44 @@ static size_t load_targets(int start_idx, int argc, char **argv, DbTarget **out_
     return count;
 }
 
-static void walk_process_rw_regions(
+static void process_chunk(
     mach_port_t task,
-    uint8_t *buffer,
+    uint64_t chunk_addr,
+    const uint8_t *buf,
+    size_t got,
     DbTarget *targets,
     size_t target_count,
     KeySet *emitted,
     PtrSet *visited,
     int pass
 ) {
+    if (pass == 2) {
+        scan_pointer_refs_in_chunk(task, buf, got, targets, target_count, emitted, visited);
+        return;
+    }
+    scan_masked_records(buf, got, targets, target_count, emitted);
+    if (!all_targets_solved(targets, target_count)) {
+        scan_plaintext_records(buf, got, targets, target_count, emitted);
+    }
+    if (!all_targets_solved(targets, target_count)) {
+        scan_salt_neighborhoods(task, chunk_addr, buf, got, targets, target_count, emitted, visited);
+    }
+}
+
+static void walk_process_regions(
+    mach_port_t task,
+    uint8_t *buffer,
+    DbTarget *targets,
+    size_t target_count,
+    KeySet *emitted,
+    PtrSet *visited,
+    int pass,
+    int ro_fallback
+) {
     mach_vm_address_t address = 0;
     natural_t depth = 0;
+    uint64_t scanned_bytes = 0;
+    uint64_t next_report = PROGRESS_STEP_BYTES;
     while (!all_targets_solved(targets, target_count)) {
         mach_vm_size_t size = 0;
         vm_region_submap_info_data_64_t info;
@@ -544,8 +618,16 @@ static void walk_process_rw_regions(
             continue;
         }
 
-        int readable_rw = (info.protection & VM_PROT_READ) && (info.protection & VM_PROT_WRITE);
-        if (readable_rw && size > 0 && size <= MAX_REGION_SIZE) {
+        int match_prot = 0;
+        if (!ro_fallback) {
+            match_prot = (info.protection & VM_PROT_READ) && (info.protection & VM_PROT_WRITE);
+        } else {
+            match_prot = (info.protection & VM_PROT_READ)
+                && !(info.protection & VM_PROT_WRITE)
+                && !(info.protection & VM_PROT_EXECUTE);
+        }
+
+        if (match_prot && size > 0 && size <= MAX_REGION_SIZE) {
             mach_vm_size_t offset = 0;
             while (offset < size && !all_targets_solved(targets, target_count)) {
                 mach_vm_size_t want = size - offset;
@@ -558,45 +640,62 @@ static void walk_process_rw_regions(
                     (mach_vm_address_t)buffer,
                     &got
                 );
-                if (kr != KERN_SUCCESS || got == 0) break;
-
-                if (pass == 1) {
-                    scan_masked_records(buffer, (size_t)got, targets, target_count, emitted);
-                    if (!all_targets_solved(targets, target_count)) {
-                        scan_plaintext_records(buffer, (size_t)got, targets, target_count, emitted);
+                if (kr == KERN_SUCCESS && got > 0) {
+                    process_chunk(task, (uint64_t)(address + offset), buffer, (size_t)got,
+                                  targets, target_count, emitted, visited, pass);
+                    scanned_bytes += (uint64_t)got;
+                    if (scanned_bytes >= next_report) {
+                        fprintf(stderr, "[scan_dbkey_mac] pass %d: 已扫描 %llu MB，已匹配 %zu/%zu 个库\n",
+                                pass,
+                                (unsigned long long)(scanned_bytes / (1024ULL * 1024ULL)),
+                                count_solved_targets(targets, target_count),
+                                target_count);
+                        fflush(stderr);
+                        next_report = scanned_bytes + PROGRESS_STEP_BYTES;
                     }
-                    if (!all_targets_solved(targets, target_count)) {
-                        scan_salt_neighborhoods(
-                            task,
-                            (uint64_t)(address + offset),
-                            buffer,
-                            (size_t)got,
-                            targets,
-                            target_count,
-                            emitted,
-                            visited
-                        );
-                    }
+                    if (offset + got >= size) break;
+                    mach_vm_size_t step = (got > CHUNK_OVERLAP) ? (got - CHUNK_OVERLAP) : got;
+                    offset += step;
                 } else {
-                    scan_pointer_refs_in_chunk(
-                        task,
-                        buffer,
-                        (size_t)got,
-                        targets,
-                        target_count,
-                        emitted,
-                        visited
-                    );
+                    /* 2MB 大块遇到守卫页/未映射页时降级按 64KB 子块读取，不丢弃整段内存 */
+                    mach_vm_size_t sub_end = offset + want;
+                    mach_vm_size_t sub_off = offset;
+                    while (sub_off < sub_end && !all_targets_solved(targets, target_count)) {
+                        mach_vm_size_t swant = sub_end - sub_off;
+                        if (swant > SUB_CHUNK_SIZE) swant = SUB_CHUNK_SIZE;
+                        mach_vm_size_t sgot = 0;
+                        kern_return_t skr = mach_vm_read_overwrite(
+                            task,
+                            address + sub_off,
+                            swant,
+                            (mach_vm_address_t)buffer,
+                            &sgot
+                        );
+                        if (skr == KERN_SUCCESS && sgot > 0) {
+                            process_chunk(task, (uint64_t)(address + sub_off), buffer, (size_t)sgot,
+                                          targets, target_count, emitted, visited, pass);
+                            scanned_bytes += (uint64_t)sgot;
+                        }
+                        sub_off += swant;
+                    }
+                    if (sub_end >= size) break;
+                    offset = (sub_end > CHUNK_OVERLAP) ? (sub_end - CHUNK_OVERLAP) : sub_end;
                 }
-
-                if (offset + got >= size) break;
-                mach_vm_size_t step = (got > CHUNK_OVERLAP) ? (got - CHUNK_OVERLAP) : got;
-                offset += step;
             }
         }
 
         if (size == 0 || address + size < address) break;
         address += size;
+        depth = 0;
+    }
+    if (scanned_bytes > 0) {
+        fprintf(stderr, "[scan_dbkey_mac] pass %d 完成：共扫描 %llu MB，命中 %zu 把密钥（覆盖 %zu/%zu 个库）\n",
+                pass,
+                (unsigned long long)(scanned_bytes / (1024ULL * 1024ULL)),
+                emitted->count,
+                count_solved_targets(targets, target_count),
+                target_count);
+        fflush(stderr);
     }
 }
 
@@ -642,6 +741,7 @@ static int run_file_mode(const char *dump_path, DbTarget *targets, size_t target
 }
 
 int main(int argc, char **argv) {
+    init_tables();
     if (argc < 2) {
         fprintf(stderr, "usage: scan_dbkey_mac <pid> [db_path ...]\n");
         return 2;
@@ -671,7 +771,7 @@ int main(int argc, char **argv) {
     mach_port_t task = MACH_PORT_NULL;
     kern_return_t kr = task_for_pid(mach_task_self(), pid, &task);
     if (kr != KERN_SUCCESS) {
-        fprintf(stderr, "task_for_pid failed: %d\n", kr);
+        fprintf(stderr, "task_for_pid failed: %d (请确认已关闭 SIP 并以管理员权限运行)\n", kr);
         free(targets);
         return 1;
     }
@@ -687,9 +787,12 @@ int main(int argc, char **argv) {
     PtrSet visited;
     visited.count = 0;
 
-    walk_process_rw_regions(task, buffer, targets, target_count, &emitted, &visited, 1);
+    walk_process_regions(task, buffer, targets, target_count, &emitted, &visited, 1, 0);
     if (!all_targets_solved(targets, target_count) && has_unsolved_salt_addrs(targets, target_count)) {
-        walk_process_rw_regions(task, buffer, targets, target_count, &emitted, &visited, 2);
+        walk_process_regions(task, buffer, targets, target_count, &emitted, &visited, 2, 0);
+    }
+    if (!all_targets_solved(targets, target_count)) {
+        walk_process_regions(task, buffer, targets, target_count, &emitted, &visited, 3, 1);
     }
 
     free(buffer);

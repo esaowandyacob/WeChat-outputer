@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from wxwatch.gui.backend import KEYS_FILE, PROJECT, cli_invocation
-from wxwatch.gui.privilege import extract_keys_gui, find_wechat_pid_safe
+from wxwatch.gui.privilege import extract_keys_gui, find_wechat_pid_safe, mac_sip_status_safe
 from wxwatch.gui.widgets import make_button
 
 detect_wechat_pid = find_wechat_pid_safe
@@ -74,13 +74,20 @@ class _KeyCheckWorker(QThread):
         self.done.emit(*self._check())
 
     def _check(self) -> tuple[str, str, str]:
+        ds = Path(self.db_storage) if self.db_storage else None
+        if not KEYS_FILE.exists() and sys.platform == "darwin" and ds and ds.is_dir():
+            try:
+                from wxwatch.keyscan_mac import import_legacy_keys_mac
+
+                import_legacy_keys_mac(ds, KEYS_FILE)
+            except Exception:
+                pass
         if not KEYS_FILE.exists():
             return "未提取密钥", "尚未生成 keys.json，请点击下方「重新提取密钥」", "err"
         try:
             keys = json.loads(KEYS_FILE.read_text(encoding="utf-8"))
         except Exception as e:
             return "密钥文件损坏", str(e), "err"
-        ds = Path(self.db_storage) if self.db_storage else None
         if not ds or not ds.exists():
             return f"已载入 {len(keys)} 个密钥", "但当前数据目录无效，请重新选择", "warn"
         from wxwatch.decryptor import Decryptor
@@ -211,6 +218,12 @@ class HomePage(QWidget):
                 "提示：提取数据库密钥需以管理员权限读取微信进程内存，微信重启后密钥变化需重新提取；"
                 "V2 图片密钥支持从本机微信配置（kvcomm / cdncomm）离线自动推导。"
             )
+        elif sys.platform == "darwin":
+            tip_text = (
+                "提示：macOS 会自动扫描微信进程内存提取全部数据库密钥（无需手动点开会话），"
+                "仅在提取时弹出一次系统管理员授权（支持 Touch ID / 密码；需先在恢复模式关闭 SIP）。"
+                "V2 图片密钥直接从本机 kvcomm 配置离线自动推导。"
+            )
         else:
             tip_text = (
                 "提示：当前以 root 运行，提取密钥与自动抓取均无需密码；"
@@ -264,9 +277,18 @@ class HomePage(QWidget):
 
     def refresh_pid(self):
         pid = detect_wechat_pid()
+        sip_disabled, _ = mac_sip_status_safe()
         if pid:
-            _set_label_state(self.pid_label, f"运行中（PID {pid}）", "ok")
-            self.pid_sub.setText("微信 4.x 客户端在线，可随时提取最新密钥")
+            if sys.platform == "darwin" and sip_disabled is False:
+                _set_label_state(self.pid_label, f"运行中（PID {pid} · SIP 开启）", "warn")
+                self.pid_sub.setText("SIP 未关闭时无法扫描新密钥，请在恢复模式执行 csrutil disable 后重启")
+            else:
+                _set_label_state(self.pid_label, f"运行中（PID {pid}）", "ok")
+                self.pid_sub.setText(
+                    "微信 4.x 客户端在线，可一键自动扫描内存提取密钥（无需手动操作微信）"
+                    if sys.platform == "darwin"
+                    else "微信 4.x 客户端在线，可随时提取最新密钥"
+                )
         else:
             _set_label_state(self.pid_label, "未检测到进程", "warn")
             self.pid_sub.setText("请先打开并登录微信 4.x（已有有效密钥仍可离线浏览）")
@@ -280,10 +302,20 @@ class HomePage(QWidget):
             self.dir_edit.setCursorPosition(0)
 
     def _browse_db_dir(self):
+        default_dir = self.dir_edit.text().strip()
+        if not default_dir:
+            if sys.platform == "darwin":
+                container = (
+                    Path.home() / "Library" / "Containers" / "com.tencent.xinWeChat"
+                    / "Data" / "Documents" / "xwechat_files"
+                )
+                default_dir = str(container if container.exists() else Path.home())
+            else:
+                default_dir = str(Path.home())
         d = QFileDialog.getExistingDirectory(
             self,
             "选择微信 db_storage 目录",
-            self.dir_edit.text() or str(Path.home()),
+            default_dir,
         )
         if d:
             self.dir_edit.setText(d)
@@ -389,11 +421,12 @@ class HomePage(QWidget):
             self.check_keys()
             self.main.reload_backend()
         else:
-            extra = (
-                "（可能微信未登录）"
-                if sys.platform == "win32"
-                else "（可能微信未登录或未使用 root 运行）"
-            )
+            if sys.platform == "win32":
+                extra = "（可能微信未登录）"
+            elif sys.platform == "darwin":
+                extra = "（请确认微信已登录、已关闭 SIP 且已通过管理员授权）"
+            else:
+                extra = "（可能微信未登录或未使用 root 运行）"
             self._log(f"[失败] 退出码 {code}{extra}")
             logbus.log(f"执行失败：wxwatch {' '.join(args)} 退出码 {code} {extra}")
 
@@ -436,7 +469,7 @@ class HomePage(QWidget):
                 self.check_image_key()
                 self.main.reload_backend()
                 return
-        if sys.platform == "win32":
+        if sys.platform in ("win32", "darwin"):
             QMessageBox.information(
                 self,
                 "提示",

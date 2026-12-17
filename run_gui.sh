@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
-# Linux 上的 PySide6 界面。自动提权，并避开系统 Qt 与 PySide6 的库冲突。
-# macOS 导出界面是 python app.py，不要跑这个脚本。
+# 统一 PySide6 图形界面启动脚本（macOS / Linux 通用）。
+# - macOS：普通用户直启，提取密钥时自动弹出系统管理员/Touch ID 授权。
+# - Linux：自动 sudo 提权，并避开系统 Qt 与 PySide6 的库冲突。
+set -e
+
 if [ "$(uname -s)" = "Darwin" ]; then
-  echo "macOS 请在项目目录运行: python app.py"
-  echo "run_gui.sh 只启动 Linux 上的界面。"
-  exit 1
+  cd "$(cd "$(dirname "$0")" && pwd)"
+  if [ -x ".venv/bin/python" ]; then
+    exec .venv/bin/python main.py gui "$@"
+  fi
+  exec python3 main.py gui "$@"
 fi
+
 cd "$(dirname "$(readlink -f "$0")")"
 QT_LIB=$(dirname "$(find .venv -name 'libQt6Core.so.6' | head -1)")
 export LD_LIBRARY_PATH="$QT_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
