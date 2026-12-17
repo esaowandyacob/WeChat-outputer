@@ -1,36 +1,79 @@
-"""实时监听页：嵌入式 watcher，新消息实时上屏；支持按会话/发言人过滤（默认全部）。"""
+"""实时监听页：嵌入式 watcher，跳过历史消息、仅捕获启动后的新消息并限流上屏，避免卡死。"""
 
-from PySide6.QtCore import Qt, QThread, Signal
+from __future__ import annotations
+
+from collections import deque
+
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QPixmap
-from PySide6.QtWidgets import (QComboBox, QFrame, QHBoxLayout, QLabel,
-                               QLineEdit, QPushButton, QTableWidgetItem,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
 
 from wxwatch.gui import logbus
 from wxwatch.gui.backend import msg_preview
 from wxwatch.gui.widgets import TypeBadge, make_table
 
 MAX_ROWS = 500
+_FLUSH_INTERVAL_MS = 50
+_FLUSH_BATCH_SIZE = 25
 
 
 class _LiveWorker(QThread):
     new_msg = Signal(dict)
+    ready = Signal(int)  # 锁定的会话表数量
     error = Signal(str)
 
     def __init__(self, backend):
         super().__init__()
         self.backend = backend
         self.watcher = None
+        self._stopping = False
+
+    def _on_message(self, m: dict):
+        if self._stopping:
+            return
+        # 图片/表情缩略图解析放在后台监听线程完成，绝不阻塞 Qt 主线程
+        if m.get("type") in ("image", "emoji", "appmsg/emoji"):
+            try:
+                preview, open_path = self.backend.media_preview_for(m)
+                if preview:
+                    m = dict(m)
+                    m["_preview_path"] = preview
+                if open_path:
+                    m = dict(m)
+                    m["_open_path"] = open_path
+            except Exception:
+                pass
+        if not self._stopping:
+            self.new_msg.emit(m)
+
+    def _on_ready(self, table_count: int):
+        if not self._stopping:
+            self.ready.emit(table_count)
 
     def run(self):
         try:
             self.watcher = self.backend.make_watcher(
-                on_message=lambda m: self.new_msg.emit(m))
+                on_message=self._on_message,
+                skip_history=True,
+                on_ready=self._on_ready,
+            )
             self.watcher.start()  # 阻塞循环，直到 stop()
         except Exception as e:
-            self.error.emit(str(e))
+            if not self._stopping:
+                self.error.emit(str(e))
 
     def stop(self):
+        self._stopping = True
         if self.watcher:
             self.watcher.stop()
 
@@ -40,6 +83,10 @@ class LivePage(QWidget):
         super().__init__()
         self.main = main
         self._worker: _LiveWorker | None = None
+        self._pending: deque[dict] = deque(maxlen=MAX_ROWS)
+        self._flush_timer = QTimer(self)
+        self._flush_timer.setInterval(_FLUSH_INTERVAL_MS)
+        self._flush_timer.timeout.connect(self._flush_pending)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 18, 24, 18)
@@ -87,7 +134,9 @@ class LivePage(QWidget):
         frow.addWidget(self.sender_edit, 1)
         cl.addLayout(frow)
 
-        tip = QLabel("监听微信数据库文件变化，新消息实时显示在这里（同时由命令行 watch 持久化到 output/）。保持微信运行即可。")
+        tip = QLabel(
+            "监听微信数据库文件变化，自动跳过历史聊天记录，仅实时显示启动后收到的新消息。保持微信运行即可。"
+        )
         tip.setProperty("muted", True)
         tip.setWordWrap(True)
         cl.addWidget(tip)
@@ -121,12 +170,20 @@ class LivePage(QWidget):
             return
         try:
             for s in b.sessions()[:500]:
-                self.chat_combo.addItem(s.get("display_name") or s["username"],
-                                        s["username"])
+                self.chat_combo.addItem(
+                    s.get("display_name") or s["username"],
+                    s["username"],
+                )
         except Exception:
             pass
 
     # ---------- 监听控制 ----------
+
+    def _repolish_btn(self):
+        st = self.btn.style()
+        if st:
+            st.unpolish(self.btn)
+            st.polish(self.btn)
 
     def toggle(self):
         if self._worker and self._worker.isRunning():
@@ -137,28 +194,41 @@ class LivePage(QWidget):
     def start(self):
         b = self.main.backend
         if not b:
-            self.status.setText("后端未就绪（先到 设置/密钥 页检查）")
+            self.status.setText("后端未就绪（先到 主页 检查密钥）")
             return
+        self._pending.clear()
         self._worker = _LiveWorker(b)
-        self._worker.new_msg.connect(self._add)
+        self._worker.new_msg.connect(self._enqueue)
+        self._worker.ready.connect(self._on_ready)
         self._worker.error.connect(self._on_error)
         self._worker.start()
-        self.dot.setStyleSheet("color:#07C160; font-size:16px;")
-        self.status.setText("监听中")
+        self._flush_timer.start()
+        self.dot.setStyleSheet("color:#F59E0B; font-size:15px;")
+        self.status.setText("正在初始化游标（跳过历史消息）…")
         self.btn.setText("停止监听")
         self.btn.setProperty("danger", True)
-        self.btn.setStyleSheet("")
-        logbus.log("实时监听已启动")
+        self._repolish_btn()
+        logbus.log("实时监听启动中（正在锁定当前消息游标）")
+
+    def _on_ready(self, table_count: int):
+        if not (self._worker and self._worker.isRunning()):
+            return
+        self.dot.setStyleSheet("color:#07C160; font-size:15px;")
+        self.status.setText(f"监听中（已锁定 {table_count} 个会话，仅接收新消息）")
+        logbus.log(f"实时监听已就绪（已跳过历史记录，锁定 {table_count} 张消息表）")
 
     def stop(self):
+        self._flush_timer.stop()
+        self._pending.clear()
         if self._worker:
             self._worker.stop()
             self._worker.wait(5000)
             self._worker = None
-        self.dot.setStyleSheet("color:#B7BCC4; font-size:16px;")
+        self.dot.setStyleSheet("color:#94A3B8; font-size:15px;")
         self.status.setText("已停止")
         self.btn.setText("开始监听")
         self.btn.setProperty("danger", False)
+        self._repolish_btn()
         logbus.log(f"实时监听已停止（本次上屏 {self._count} 条）")
 
     def _match(self, m: dict) -> bool:
@@ -173,17 +243,48 @@ class LivePage(QWidget):
                 return False
         return True
 
-    def _add(self, m: dict):
+    def _enqueue(self, m: dict):
         if not self._match(m):
             self._filtered += 1
             self._sync_count()
             return
+        self._pending.append(m)
+        if not self._flush_timer.isActive():
+            self._flush_pending()
+
+    def _flush_pending(self):
+        if not self._pending:
+            return
+        processed = 0
+        self.table.setUpdatesEnabled(False)
+        try:
+            while self._pending and processed < _FLUSH_BATCH_SIZE:
+                m = self._pending.popleft()
+                self._insert_row(m)
+                processed += 1
+        finally:
+            self.table.setUpdatesEnabled(True)
+        if processed:
+            self._sync_count()
+
+    def _add(self, m: dict):
+        """单条直接上屏入口（便于单元测试直接调用）。"""
+        if not self._match(m):
+            self._filtered += 1
+            self._sync_count()
+            return
+        self._insert_row(m)
+        self._sync_count()
+
+    def _insert_row(self, m: dict):
         self.table.insertRow(0)
+
         def cell(c, w):
             if isinstance(w, QWidget):
                 self.table.setCellWidget(0, c, w)
             else:
                 self.table.setItem(0, c, QTableWidgetItem(w))
+
         cell(0, (m.get("time") or "")[5:])
         cell(1, m.get("talker_name") or m.get("talker") or "")
         cell(2, m.get("sender_name") or m.get("sender") or "")
@@ -197,7 +298,6 @@ class LivePage(QWidget):
         while self.table.rowCount() > MAX_ROWS:
             self.table.removeRow(self.table.rowCount() - 1)
         self._count += 1
-        self._sync_count()
 
     def _sync_count(self):
         txt = f"{self._count} 条新消息"
@@ -206,11 +306,10 @@ class LivePage(QWidget):
         self.count_label.setText(txt)
 
     def _content_cell(self, m: dict):
-        """图片/表情消息尽量显示缩略图 + 文字预览；任一环节失败静默回退纯文字。"""
+        """图片/表情消息尽量显示缩略图 + 文字预览；仅使用后台已解析路径，绝不在主线程阻塞 IO。"""
         if m.get("type") in ("image", "emoji", "appmsg/emoji"):
             try:
-                backend = self.main.backend
-                preview = backend.media_preview_for(m)[0] if backend else None
+                preview = m.get("_preview_path")
                 pm = QPixmap(preview) if preview else QPixmap()
                 if not pm.isNull():
                     if pm.height() > 56:

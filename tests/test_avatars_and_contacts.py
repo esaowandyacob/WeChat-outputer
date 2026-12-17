@@ -329,3 +329,121 @@ def test_conversations_page_delegate_and_avatar_rendering(tmp_path: Path) -> Non
     page.close()
     page.deleteLater()
     app.processEvents()
+
+
+def test_invisible_names_group_ext_buffer_and_system_bubble(tmp_path: Path) -> None:
+    """验证不可见字符昵称清洗、chat_room.ext_buffer 群内昵称兜底、系统消息居中胶囊与防空白头像。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from wxwatch.gui.backend import msg_preview
+    from wxwatch.gui.widgets import Avatar, BubbleMessage, _first_visible_char, render_monogram_avatar
+    from wxwatch.parser import Parser, _parse_chatroom_ext_buffer, clean_visible_name
+
+    # 1. 不可见占位符与控制字符清洗
+    assert clean_visible_name("\u3164\u3164") is None
+    assert clean_visible_name("\x7f\x7f\x7f") is None
+    assert clean_visible_name("\u3000\u200b ") is None
+    assert clean_visible_name("\u3164天商 女") == "天商 女"
+    assert _first_visible_char("\u3164", fallback="wxid_abc") == "W"
+
+    # 2. 解析 chat_room.ext_buffer 中的群内昵称
+    def _pb_str(field_no: int, text: str) -> bytes:
+        raw = text.encode("utf-8")
+        return bytes([(field_no << 3) | 2, len(raw)]) + raw
+
+    entry = _pb_str(1, "wxid_blank") + _pb_str(2, "\u3164群内真名")
+    ext_buf = bytes([(1 << 3) | 2, len(entry)]) + entry
+    assert _parse_chatroom_ext_buffer(ext_buf) == {"wxid_blank": "群内真名"}
+
+    # 3. 空白昵称联系人在群聊中优先回退群内昵称，私聊回退微信号 alias
+    contact_db = tmp_path / "contact.db"
+    conn = sqlite3.connect(contact_db)
+    conn.execute(
+        "CREATE TABLE contact (username TEXT, nick_name TEXT, remark TEXT, alias TEXT, small_head_url TEXT, big_head_url TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO contact VALUES (?, ?, ?, ?, ?, ?)",
+        ("wxid_blank", "\u3164", "", "real_alias", "", ""),
+    )
+    conn.execute("CREATE TABLE chat_room (id INT, username TEXT, ext_buffer BLOB)")
+    conn.execute(
+        "INSERT INTO chat_room VALUES (?, ?, ?)",
+        (1, "room_x@chatroom", ext_buf),
+    )
+    conn.commit()
+    conn.close()
+
+    class _Dec:
+        def connect(self, rel: str):
+            assert rel == "contact/contact.db"
+            return sqlite3.connect(contact_db)
+
+    parser = Parser(_Dec(), tmp_path / "wxid_self_0001")
+    assert parser.display_name("wxid_blank", room="room_x@chatroom") == "群内真名"
+    assert parser.display_name("wxid_blank") == "real_alias"
+
+    # 4. 系统消息 XML 预览提取与居中胶囊渲染（无空白左侧头像）
+    revoke_xml = '<?xml version="1.0"?><sysmsg type="revokemsg"><revokemsg><replacemsg><![CDATA["张三"撤回了一条消息]]></replacemsg></revokemsg></sysmsg>'
+    assert "撤回了一条消息" in msg_preview({"type": "system", "content": revoke_xml})
+
+    app = QApplication.instance() or QApplication([])
+    pm = render_monogram_avatar("\u3164", size=36, color_seed="wxid_blank")
+    assert not pm.isNull()
+
+    sys_bubble = BubbleMessage(
+        {"type": "system", "content": revoke_xml, "time": "2026-12-17 10:00:00"},
+        show_sender=True,
+    )
+    assert sys_bubble.findChildren(Avatar) == []
+
+    invis_bubble = BubbleMessage(
+        {
+            "direction": "recv",
+            "sender": "wxid_blank",
+            "sender_name": "\u3164",
+            "talker": "room_x@chatroom",
+            "talker_name": "测试群",
+            "type": "text",
+            "content": "你好",
+            "time": "2026-12-17 10:01:00",
+        },
+        show_sender=True,
+    )
+    from PySide6.QtWidgets import QLabel
+    assert len(invis_bubble.findChildren(Avatar)) == 1
+    label_texts = [lb.text() for lb in invis_bubble.findChildren(QLabel)]
+    assert any("wxid_blank" in t for t in label_texts)
+    assert not any("\u3164" in t for t in label_texts)
+
+    # 5. 切换会话时旧气泡立即隐藏脱离父控件，不会残影重叠
+    from wxwatch.gui.page_conversations import ConversationsPage
+
+    class _StubMain:
+        backend = None
+
+    conv_page = ConversationsPage(_StubMain())
+    conv_page._current = "room_a@chatroom"
+    conv_page._render_msgs(
+        "room_a@chatroom",
+        [
+            {"direction": "recv", "sender": "u1", "sender_name": "甲", "type": "text", "content": "第一条", "time": "2026-12-17 09:00:00"},
+            {"direction": "recv", "sender": "u2", "sender_name": "乙", "type": "text", "content": "第二条", "time": "2026-12-17 09:01:00"},
+        ],
+    )
+    assert len(conv_page.msg_box.findChildren(BubbleMessage)) == 2
+    conv_page._current = "room_b@chatroom"
+    conv_page._render_msgs(
+        "room_b@chatroom",
+        [
+            {"direction": "recv", "sender": "u3", "sender_name": "丙", "type": "text", "content": "新会话", "time": "2026-12-17 09:02:00"},
+        ],
+    )
+    assert len(conv_page.msg_box.findChildren(BubbleMessage)) == 1
+    conv_page.on_close()
+    conv_page.close()
+    conv_page.deleteLater()
+
+    sys_bubble.deleteLater()
+    invis_bubble.deleteLater()
+    app.processEvents()

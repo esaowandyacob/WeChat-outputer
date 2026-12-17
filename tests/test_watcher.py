@@ -27,6 +27,13 @@ class FakeParser:
     def sessions(self):
         return [{"username": "wxid_test"}]
 
+    def snapshot_cursors(self, cancel=None):
+        cursors = {}
+        for message in self.messages:
+            t = message["table"]
+            cursors[t] = max(cursors.get(t, 0), message["local_id"])
+        return cursors
+
 
 # 预览生命周期不得创建输出目录，也不得阻止后续完整持久化。
 def test_preview_does_not_create_output_or_advance_export(tmp_path: Path):
@@ -109,3 +116,92 @@ def test_legacy_chat_file_is_preserved(tmp_path: Path):
     watcher._emit({"talker": "wxid_new", "talker_name": "同名会话"})
     assert legacy.read_bytes() == original
     assert len(list(chats.glob("*.jsonl"))) == 2
+
+
+# 实时监听预览模式（skip_history=True）启动时必须跳过历史消息，仅捕获之后新增的消息。
+def test_skip_history_only_emits_new_messages(tmp_path: Path):
+    import threading
+    import types
+
+    parser = FakeParser()
+    received = []
+    ready_evt = threading.Event()
+    ready_tables = []
+
+    fake_dec = types.SimpleNamespace(db_storage=tmp_path)
+    watcher = MessageWatcher(
+        fake_dec,
+        parser,
+        tmp_path / "out",
+        verbose=False,
+        persist=False,
+        skip_history=True,
+        on_message=received.append,
+        on_ready=lambda n: (ready_tables.append(n), ready_evt.set()),
+    )
+
+    t = threading.Thread(target=watcher.start, daemon=True)
+    t.start()
+    assert ready_evt.wait(timeout=3.0)
+    assert ready_tables == [1]
+    # 启动完成不得吐出任何历史消息
+    assert received == []
+
+    # 追加一条启动后的新消息，触发增量解析应只收到这一条
+    parser.messages.append(
+        {
+            "table": "test:messages",
+            "local_id": 3,
+            "talker": "wxid_test",
+            "talker_name": "测试会话",
+        }
+    )
+    assert watcher.parse_once() == 1
+    assert [m["local_id"] for m in received] == [3]
+
+    watcher.stop()
+    t.join(timeout=3.0)
+    assert not t.is_alive()
+
+
+# LivePage 批量缓冲与节流上屏：大量消息涌入时按批刷新且限制行数上限，不阻塞主线程。
+def test_live_page_throttled_enqueue_and_cap():
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from wxwatch.gui.page_live import LivePage, _FLUSH_BATCH_SIZE
+
+    app = QApplication.instance() or QApplication([])
+
+    class _StubMain:
+        backend = None
+
+    page = LivePage(_StubMain())
+    page._flush_timer.start()
+    for i in range(_FLUSH_BATCH_SIZE + 10):
+        page._enqueue(
+            {
+                "time": "2026-12-17 10:00:00",
+                "talker": "wxid_a",
+                "talker_name": "测试好友",
+                "sender": "wxid_a",
+                "sender_name": "测试好友",
+                "type": "text",
+                "content": f"msg {i}",
+            }
+        )
+    # 尚未 flush 前队列已缓冲，不直接同步塞满表格
+    assert len(page._pending) == _FLUSH_BATCH_SIZE + 10
+    page._flush_pending()
+    assert page.table.rowCount() == _FLUSH_BATCH_SIZE
+    assert len(page._pending) == 10
+    page._flush_pending()
+    assert page.table.rowCount() == _FLUSH_BATCH_SIZE + 10
+    assert len(page._pending) == 0
+
+    page.on_close()
+    page.close()
+    page.deleteLater()
+    app.processEvents()

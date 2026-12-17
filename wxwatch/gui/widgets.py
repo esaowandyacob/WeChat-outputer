@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 
 from wxwatch.emoji import emoji_label
 from wxwatch.gui.backend import msg_preview
+from wxwatch.parser import clean_visible_name
 
 _AVATAR_COLORS = [
     "#07C160", "#3B82F6", "#F59E0B", "#EF4444", "#8B5CF6",
@@ -137,6 +138,17 @@ def render_group_collage_avatar(
     return out
 
 
+def _first_visible_char(name: str, fallback: str = "?") -> str:
+    """提取首个真正可见字符，避免 \u3164/\u2800/控制字符导致首字头像空白。"""
+    for candidate in (name, fallback):
+        cleaned = clean_visible_name(candidate)
+        if cleaned:
+            for ch in cleaned:
+                if not ch.isspace():
+                    return ch.upper()
+    return "?"
+
+
 def render_monogram_avatar(
     name: str,
     size: int = 40,
@@ -149,8 +161,7 @@ def render_monogram_avatar(
     dpr = max(1.0, float(dpr))
     px = max(1, int(round(size * dpr)))
     rad = (min(size // 2, max(6, size // 5)) if radius is None else radius) * dpr
-    ch = (name or "?").strip()
-    ch = ch[0].upper() if ch else "?"
+    ch = _first_visible_char(name, fallback=color_seed or "?")
     bg = QColor(avatar_color(color_seed or name or "?"))
 
     out = QPixmap(px, px)
@@ -287,15 +298,46 @@ class BubbleMessage(QWidget):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self._backend = backend
         self._movie: QMovie | None = None
+
+        mtype = str(msg.get("type") or "")
+        # 系统提示 / 拍一拍：按微信样式居中灰底胶囊显示，不画空白左侧头像与发言人 ID
+        if mtype in ("system", "pat"):
+            outer = QHBoxLayout(self)
+            outer.setContentsMargins(20, 6, 20, 6)
+            outer.addStretch(1)
+            time_str = str(msg.get("time") or "")
+            notice_txt = msg_preview(msg, 180)
+            if time_str:
+                notice_txt = f"{time_str}  {notice_txt}"
+            pill = QLabel(notice_txt)
+            pill.setWordWrap(True)
+            pill.setMaximumWidth(520)
+            pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            pill.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            pill.setStyleSheet(
+                "background:rgba(148,163,184,0.18); color:#64748B;"
+                "border-radius:10px; padding:4px 12px; font-size:11px;"
+            )
+            outer.addWidget(pill)
+            outer.addStretch(1)
+            return
+
         sent = msg.get("direction") == "sent"
         sender_id = (
             getattr(getattr(backend, "parser", None), "self_username", None)
             if sent
             else (msg.get("sender") or msg.get("talker"))
         )
-        name = msg.get("sender_name") or msg.get("talker_name") or "?"
         if sent:
             name = "我"
+        else:
+            name = (
+                clean_visible_name(msg.get("sender_name"))
+                or clean_visible_name(msg.get("sender"))
+                or clean_visible_name(msg.get("talker_name"))
+                or clean_visible_name(msg.get("talker"))
+                or "?"
+            )
 
         avatar_path = msg.get("_avatar_path")
         if not avatar_path and backend is not None and sender_id and hasattr(backend, "avatar_path"):

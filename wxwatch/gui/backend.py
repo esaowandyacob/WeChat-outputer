@@ -401,11 +401,19 @@ class Backend:
 
     # ---------- 实时 ----------
 
-    def make_watcher(self, on_message):
+    def make_watcher(self, on_message, *, skip_history: bool = True, on_ready=None):
         from wxwatch.watcher import MessageWatcher
 
-        return MessageWatcher(self.dec, self.parser, OUTPUT_DIR,
-                              verbose=False, persist=False, on_message=on_message)
+        return MessageWatcher(
+            self.dec,
+            self.parser,
+            OUTPUT_DIR,
+            verbose=False,
+            persist=False,
+            on_message=on_message,
+            skip_history=skip_history,
+            on_ready=on_ready,
+        )
 
 
 def _norm_ts(ts) -> int | None:
@@ -454,14 +462,32 @@ def msg_preview(msg: dict, maxlen: int = 60) -> str:
         p = emoji_label(msg)
     elif msg.get("content"):
         p = str(msg["content"])
-        # voip/系统消息是 XML，提取 CDATA 里的可读文本
-        if p.startswith("<"):
+        # voip / 系统消息（含 revokemsg、sysmsgtemplate 等）可能是 XML，提取可读文本
+        stripped = p.lstrip()
+        if "<" in stripped and (
+            stripped.startswith("<")
+            or "<sysmsg" in stripped
+            or "<voipmsg" in stripped
+        ):
             import re as _re
-            m = _re.search(r"<!\[CDATA\[(.*?)\]\]>", p, _re.S)
-            if m:
-                p = m.group(1)
-            elif p.lstrip().startswith(("<voipmsg", "<sysmsg")):
-                p = f"[{_PREVIEW_TYPE_LABELS.get(mtype, mtype or '系统')}]"
+            # 撤回消息优先取 <replacemsg> 内文案
+            rm = _re.search(r"<replacemsg>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?<\/replacemsg>", p, _re.S)
+            if rm and rm.group(1).strip():
+                p = rm.group(1).strip()
+            else:
+                # sysmsgtemplate：提取 <plain> 或 CDATA，否则剔除标签
+                cd = _re.findall(r"<!\[CDATA\[(.*?)\]\]>", p, _re.S)
+                useful = [
+                    c.strip()
+                    for c in cd
+                    if c.strip()
+                    and not c.strip().startswith("<")
+                    and not _re.fullmatch(r"\$[^$]+\$", c.strip())
+                ]
+                if useful:
+                    p = " ".join(useful)
+                elif stripped.startswith(("<?xml", "<voipmsg", "<sysmsg")) or "<sysmsg" in stripped:
+                    p = f"[{_PREVIEW_TYPE_LABELS.get(mtype, mtype or '系统消息')}]"
     elif msg.get("title"):
         p = f"[{mtype.split('/')[-1] or '分享'}] {msg['title']}"
     elif msg.get("file"):

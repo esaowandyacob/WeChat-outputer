@@ -19,6 +19,7 @@ import hashlib
 import os
 import re
 import threading
+import unicodedata
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
@@ -67,6 +68,120 @@ _ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 _SENDER_RE = re.compile(r"^([A-Za-z0-9_-]+):\n(.*)$", re.S)
 _MD5_RE = re.compile(rb"[0-9a-f]{32}")
 _XML_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+# 微信昵称里常见的不可见占位符（朝鲜文填充符、盲文空白、零宽字符、全角空格等）
+_INVISIBLE_CHARS = frozenset({
+    "\u3164", "\u115f", "\u1160", "\uffa0", "\u2800",
+    "\u034f", "\u180e", "\u200b", "\u200c", "\u200d",
+    "\u200e", "\u200f", "\ufeff", "\u2060", "\u00ad",
+})
+
+
+def clean_visible_name(value: object) -> str | None:
+    """清洗昵称/备注中的不可见占位符与控制字符；若不含任何可见字符则返回 None。"""
+    if value is None:
+        return None
+    s = str(value)
+    if not s:
+        return None
+    cleaned_chars: list[str] = []
+    has_visible = False
+    for ch in s:
+        if ch in _INVISIBLE_CHARS:
+            continue
+        cat = unicodedata.category(ch)
+        if cat in ("Cc", "Cf", "Cs"):
+            continue
+        if cat.startswith("Z"):
+            cleaned_chars.append(" ")
+            continue
+        has_visible = True
+        cleaned_chars.append(ch)
+    if not has_visible:
+        return None
+    out = " ".join("".join(cleaned_chars).split())
+    return out or None
+
+
+def _parse_chatroom_ext_buffer(buf: object) -> dict[str, str]:
+    """解析 contact.db chat_room.ext_buffer（protobuf）中的群成员群内昵称。"""
+    if not isinstance(buf, (bytes, bytearray)) or not buf:
+        return {}
+    data = bytes(buf)
+
+    def _read_varint(b: bytes, pos: int) -> tuple[int, int] | None:
+        val = 0
+        shift = 0
+        while pos < len(b) and shift < 35:
+            byte = b[pos]
+            pos += 1
+            val |= (byte & 0x7F) << shift
+            if not (byte & 0x80):
+                return val, pos
+            shift += 7
+        return None
+
+    nicks: dict[str, str] = {}
+    pos = 0
+    while pos < len(data):
+        rv = _read_varint(data, pos)
+        if not rv:
+            break
+        tag, pos = rv
+        wire = tag & 0x07
+        if wire == 2:
+            lv = _read_varint(data, pos)
+            if not lv:
+                break
+            ln, pos = lv
+            chunk = data[pos : pos + ln]
+            pos += ln
+            if (tag >> 3) == 1:
+                sp = 0
+                uname = ""
+                nick = ""
+                while sp < len(chunk):
+                    sv = _read_varint(chunk, sp)
+                    if not sv:
+                        break
+                    stag, sp = sv
+                    swire = stag & 0x07
+                    if swire == 2:
+                        slv = _read_varint(chunk, sp)
+                        if not slv:
+                            break
+                        sln, sp = slv
+                        val = chunk[sp : sp + sln].decode("utf-8", errors="ignore")
+                        sp += sln
+                        if (stag >> 3) == 1:
+                            uname = val
+                        elif (stag >> 3) == 2:
+                            nick = val
+                    elif swire == 0:
+                        sk = _read_varint(chunk, sp)
+                        if not sk:
+                            break
+                        _, sp = sk
+                    elif swire == 5:
+                        sp += 4
+                    elif swire == 1:
+                        sp += 8
+                    else:
+                        break
+                clean_nick = clean_visible_name(nick)
+                if uname and clean_nick:
+                    nicks[uname] = clean_nick
+        elif wire == 0:
+            sk = _read_varint(data, pos)
+            if not sk:
+                break
+            _, pos = sk
+        elif wire == 5:
+            pos += 4
+        elif wire == 1:
+            pos += 8
+        else:
+            break
+    return nicks
 
 
 def md5(s: str) -> str:
@@ -101,6 +216,7 @@ class Parser:
         self._contacts: dict[str, dict] | None = None
         self._contacts_lock = threading.Lock()
         self._chatroom_members: dict[str, list[str]] = {}
+        self._chatroom_nicks: dict[str, dict[str, str]] = {}
         self._session_titles: dict[str, str] = {}
         self._msg_tables: list[tuple[str, str, str]] | None = None
         self._name2id: dict[str, dict[int, str]] = {}  # db_rel -> {rowid: username}
@@ -125,6 +241,7 @@ class Parser:
                 return self._contacts
             out: dict[str, dict] = {}
             members_map: dict[str, list[str]] = {}
+            room_nicks_map: dict[str, dict[str, str]] = {}
             try:
                 conn = self.dec.connect("contact/contact.db")
             except Exception as e:
@@ -187,28 +304,43 @@ class Parser:
                                 }
                         except Exception:
                             pass
-                    # 读取群成员关系（用于未命名群聊拼装可读群名 & 群聊拼图头像）
-                    if {"chat_room", "chatroom_member", "name2id"} <= tbls:
+                    # 读取群成员关系与群内昵称（用于未命名群聊、群聊拼图头像与空白昵称兜底）
+                    if "chat_room" in tbls:
                         try:
-                            n2i = {
-                                r[0]: r[1]
-                                for r in conn.execute(
-                                    'SELECT rowid, username FROM "name2id"'
-                                )
-                            }
-                            room_id_map = {
-                                r[0]: r[1]
-                                for r in conn.execute(
-                                    'SELECT id, username FROM "chat_room"'
-                                )
-                            }
-                            for room_id, member_id in conn.execute(
-                                'SELECT room_id, member_id FROM "chatroom_member"'
-                            ):
-                                room_u = room_id_map.get(room_id)
-                                mem_u = n2i.get(member_id)
-                                if room_u and mem_u:
-                                    members_map.setdefault(room_u, []).append(mem_u)
+                            cr_cols = [r[1] for r in conn.execute('PRAGMA table_info("chat_room")')]
+                            has_ext = "ext_buffer" in cr_cols
+                            room_id_map: dict = {}
+                            if has_ext:
+                                for rid, ru, ext_buf in conn.execute(
+                                    'SELECT id, username, ext_buffer FROM "chat_room"'
+                                ):
+                                    if rid is not None and ru:
+                                        room_id_map[rid] = ru
+                                    if ru and ext_buf:
+                                        rn = _parse_chatroom_ext_buffer(ext_buf)
+                                        if rn:
+                                            room_nicks_map[ru] = rn
+                            else:
+                                room_id_map = {
+                                    r[0]: r[1]
+                                    for r in conn.execute(
+                                        'SELECT id, username FROM "chat_room"'
+                                    )
+                                }
+                            if {"chatroom_member", "name2id"} <= tbls:
+                                n2i = {
+                                    r[0]: r[1]
+                                    for r in conn.execute(
+                                        'SELECT rowid, username FROM "name2id"'
+                                    )
+                                }
+                                for room_id, member_id in conn.execute(
+                                    'SELECT room_id, member_id FROM "chatroom_member"'
+                                ):
+                                    room_u = room_id_map.get(room_id)
+                                    mem_u = n2i.get(member_id)
+                                    if room_u and mem_u:
+                                        members_map.setdefault(room_u, []).append(mem_u)
                         except Exception:
                             pass
             except Exception as e:
@@ -219,6 +351,7 @@ class Parser:
             if out:
                 self._contacts = out
                 self._chatroom_members = members_map
+                self._chatroom_nicks = room_nicks_map
             return out
 
     def chatroom_members(self, room_username: str) -> list[str]:
@@ -239,9 +372,14 @@ class Parser:
             m for m in members if m == self.self_username
         ]
         contacts = self._contacts or {}
+        room_nicks = self._chatroom_nicks.get(room_username) or {}
         for m in ordered:
             c = contacts.get(m)
-            label = (c.get("remark") or c.get("nickname")) if c else None
+            label = (
+                clean_visible_name(c.get("remark")) if c else None
+            ) or (
+                clean_visible_name(c.get("nickname")) if c else None
+            ) or clean_visible_name(room_nicks.get(m))
             if label and label not in names:
                 names.append(label)
             if len(names) >= 3:
@@ -289,9 +427,9 @@ class Parser:
                     # 单聊在 contact/SessionNoContactInfoTable 都缺失时，兜底用最近发送人显示名
                     if disp == username and not str(username).endswith("@chatroom"):
                         last_sender = rec.get("last_msg_sender")
-                        last_sname = rec.get("last_sender_display_name")
+                        last_sname = clean_visible_name(rec.get("last_sender_display_name"))
                         if last_sname and (not last_sender or last_sender == username):
-                            disp = str(last_sname)
+                            disp = last_sname
                     sessions.append({
                         "username": username,
                         "display_name": disp,
@@ -309,16 +447,28 @@ class Parser:
         sessions.sort(key=lambda s: s["last_time"] or "", reverse=True)
         return sessions
 
-    def display_name(self, username: str | None) -> str | None:
+    def display_name(self, username: str | None, room: str | None = None) -> str | None:
         if not username:
             return None
         c = self.contacts().get(username)
         if c:
-            name = c.get("remark") or c.get("nickname")
-            if name:
-                return name
-        if username in self._session_titles:
-            return self._session_titles[username]
+            remark = clean_visible_name(c.get("remark"))
+            if remark:
+                return remark
+            nick = clean_visible_name(c.get("nickname"))
+            if nick:
+                return nick
+        if room:
+            rnick = clean_visible_name((self._chatroom_nicks.get(room) or {}).get(username))
+            if rnick:
+                return rnick
+        if c:
+            alias = clean_visible_name(c.get("alias"))
+            if alias:
+                return alias
+        stitle = clean_visible_name(self._session_titles.get(username))
+        if stitle:
+            return stitle
         if str(username).endswith("@chatroom"):
             group_name = self._unnamed_group_title(username)
             if group_name:
@@ -410,6 +560,36 @@ class Parser:
 
     # ---------- 消息遍历 ----------
 
+    def snapshot_cursors(self, cancel=None) -> dict[str, int]:
+        """快速采集每张消息表当前最大 local_id（供实时监听跳过历史消息）。"""
+        cursors: dict[str, int] = {}
+        by_db: dict[str, list[str]] = {}
+        for rel, table, _talker in self._resolve_msg_tables():
+            by_db.setdefault(rel, []).append(table)
+        for rel, tables in by_db.items():
+            if cancel and cancel():
+                return cursors
+            try:
+                conn = self.dec.connect(rel)
+            except Exception:
+                continue
+            try:
+                with mute_c_stderr():
+                    for table in tables:
+                        if cancel and cancel():
+                            return cursors
+                        try:
+                            row = conn.execute(
+                                f'SELECT MAX(local_id) FROM "{table}"'
+                            ).fetchone()
+                            if row and row[0] is not None:
+                                cursors[f"{rel}:{table}"] = int(row[0])
+                        except Exception:
+                            continue
+            finally:
+                conn.close()
+        return cursors
+
     def iter_messages(self, since: dict[str, int] | None = None):
         """遍历消息。since: {'<db_rel>:<table>': max_local_id} 增量游标。"""
         since = since or {}
@@ -469,6 +649,11 @@ class Parser:
         else:
             type_name = MSG_TYPES.get(base_type, f"type_{base_type}")
 
+        is_group = talker.endswith("@chatroom")
+        # 单聊非系统消息若 real_sender_id 缺失，回退为对方 talker，避免气泡无头像/ID
+        if not sender and not is_group and base_type not in (10000, 244):
+            sender = talker
+
         msg = {
             "local_id": local_id,
             "server_id": server_id,
@@ -476,9 +661,9 @@ class Parser:
             "table": f"{rel}:{table}",
             "talker": talker,
             "talker_name": self.display_name(talker) if not talker.startswith("unknown:") else talker,
-            "chat_type": "group" if talker.endswith("@chatroom") else "single",
+            "chat_type": "group" if is_group else "single",
             "sender": sender,
-            "sender_name": self.display_name(sender) if sender else None,
+            "sender_name": self.display_name(sender, room=talker if is_group else None) if sender else None,
             "direction": "sent" if sender == self.self_username else "recv",
             "time": _fmt_time(create_time),
             "timestamp": create_time,
@@ -488,7 +673,7 @@ class Parser:
             "base_type": base_type,
             "sub_type": sub_type,
         }
-        if not sender and not talker.endswith("@chatroom"):
+        if not sender and not is_group:
             msg["direction"] = "recv"
 
         # 类型相关内容

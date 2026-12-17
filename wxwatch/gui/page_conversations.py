@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from wxwatch.gui.backend import msg_preview
+from wxwatch.parser import clean_visible_name
 from wxwatch.gui.widgets import (
     BubbleMessage,
     make_button,
@@ -117,7 +118,11 @@ class _SessionItemDelegate(QStyledItemDelegate):
             return
 
         username = str(session.get("username") or "")
-        name = str(session.get("display_name") or username or "?")
+        name = (
+            clean_visible_name(session.get("display_name"))
+            or clean_visible_name(username)
+            or "?"
+        )
         is_group = session.get("type") == "group" or username.endswith("@chatroom")
         time_str = str(session.get("last_time") or "")[5:16]
         preview = msg_preview({"content": session.get("last_msg_preview")}, 60)
@@ -240,10 +245,10 @@ class _AvatarFetchWorker(QThread):
 
     batch_ready = Signal(list)  # list[str] updated usernames
 
-    def __init__(self, backend, usernames: list[str], limit: int = 120):
+    def __init__(self, backend, usernames: list[str], limit: int | None = None):
         super().__init__()
         self.backend = backend
-        self.usernames = usernames[:limit]
+        self.usernames = usernames if limit is None else usernames[:limit]
         self._cancel = False
 
     def cancel(self):
@@ -491,7 +496,7 @@ class ConversationsPage(QWidget):
         ]
         if not missing:
             return
-        self._avatar_worker = _AvatarFetchWorker(b, missing, limit=120)
+        self._avatar_worker = _AvatarFetchWorker(b, missing, limit=None)
         self._avatar_worker.batch_ready.connect(self._on_avatars_ready)
         self._avatar_worker.start()
 
@@ -561,20 +566,32 @@ class ConversationsPage(QWidget):
                 break
         self.chat_title.setText(f"{name or talker}（{len(msgs)} 条）")
         self.btn_more.setVisible(len(msgs) >= self._limit)
-        # 清空旧气泡
-        while self.msg_lay.count() > 1:
-            item = self.msg_lay.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-        is_group = talker.endswith("@chatroom")
-        for m in msgs:
-            self.msg_lay.insertWidget(
-                self.msg_lay.count() - 1,
-                BubbleMessage(m, show_sender=is_group, backend=self.main.backend),
-            )
-        # 显式设定内容最小高度，触发 ScrollArea 滚动（布局压缩的已知问题）
-        self.msg_box.setMinimumHeight(0)
-        self.msg_box.setMinimumHeight(self.msg_lay.sizeHint().height())
+        # 清空旧气泡：先隐藏并脱离父控件，避免 deleteLater() 尚未执行时旧气泡残影重叠
+        self.msg_box.setUpdatesEnabled(False)
+        try:
+            while self.msg_lay.count() > 1:
+                item = self.msg_lay.takeAt(0)
+                w = item.widget()
+                if w is not None:
+                    movie = getattr(w, "_movie", None)
+                    if movie is not None:
+                        movie.stop()
+                    w.hide()
+                    w.setParent(None)
+                    w.deleteLater()
+            is_group = talker.endswith("@chatroom")
+            for m in msgs:
+                self.msg_lay.insertWidget(
+                    self.msg_lay.count() - 1,
+                    BubbleMessage(m, show_sender=is_group, backend=self.main.backend),
+                )
+            self.msg_lay.invalidate()
+            self.msg_lay.activate()
+            # 显式设定内容最小高度，触发 ScrollArea 滚动（布局压缩的已知问题）
+            self.msg_box.setMinimumHeight(0)
+            self.msg_box.setMinimumHeight(self.msg_lay.sizeHint().height())
+        finally:
+            self.msg_box.setUpdatesEnabled(True)
         # 滚到底部（等布局完成后再滚，否则停在旧位置）
         QTimer.singleShot(0, self._scroll_bottom)
 

@@ -52,12 +52,21 @@ class _TriggerHandler(FileSystemEventHandler):
             self._timer.daemon = True
             self._timer.start()
 
+    def cancel(self):
+        with self._lock:
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+
 
 class MessageWatcher:
     def __init__(self, decryptor, parser, out_dir: Path, verbose: bool = True,
-                 persist: bool = True, on_message=None):
+                 persist: bool = True, on_message=None,
+                 skip_history: bool | None = None, on_ready=None):
         """persist=False 时只解析不落盘（GUI 实时预览用）；
-        on_message: 每条新消息的回调（在解析线程中调用）。"""
+        skip_history: 启动时是否只采集当前最大游标而不吐出历史消息（默认 persist=False 时为 True，避免 GUI 灌入几十万条历史导致卡死）；
+        on_message: 每条新消息的回调（在解析线程中调用）；
+        on_ready: 初始化完成回调 on_ready(table_count)。"""
         self.dec = decryptor
         self.parser = parser
         self.out_dir = Path(out_dir)
@@ -66,10 +75,14 @@ class MessageWatcher:
         self.verbose = verbose
         self.persist = persist
         self.on_message = on_message
+        self.skip_history = (not persist) if skip_history is None else bool(skip_history)
+        self.on_ready = on_ready
         self._state_file = self.out_dir / "state.json"
         self._cursors: dict[str, int] = self._load_state() if persist else {}
         self._observer: Observer | None = None
+        self._handler: _TriggerHandler | None = None
         self._running = False
+        self._stop_event = threading.Event()
         self._lock = threading.Lock()
 
     def _load_state(self) -> dict[str, int]:
@@ -130,12 +143,22 @@ class MessageWatcher:
 
     # ---------- 增量解析 ----------
 
+    def init_cursors(self) -> int:
+        """将游标快进到各消息表当前最新 local_id，不吐出历史消息。"""
+        with self._lock:
+            snap = self.parser.snapshot_cursors(cancel=self._stop_event.is_set)
+            for tbl, lid in snap.items():
+                self._cursors[tbl] = max(self._cursors.get(tbl, 0), lid)
+            return len(self._cursors)
+
     def parse_once(self) -> int:
         """执行一轮增量解析，返回新消息数。"""
         with self._lock:
             count = 0
             try:
                 for msg in self.parser.iter_messages(since=self._cursors):
+                    if self._stop_event.is_set():
+                        break
                     self._emit(msg)
                     lid = msg.get("local_id")
                     if isinstance(lid, int):
@@ -161,38 +184,67 @@ class MessageWatcher:
     # ---------- 监听 ----------
 
     def start(self):
-        handler = _TriggerHandler(self._on_trigger)
+        self._stop_event.clear()
+        self._running = True
+        self._handler = _TriggerHandler(self._on_trigger)
         self._observer = Observer()
         for d in WATCH_DIRS:
             path = self.dec.db_storage / d
             if path.exists():
-                self._observer.schedule(handler, str(path), recursive=False)
+                self._observer.schedule(self._handler, str(path), recursive=False)
         self._observer.start()
-        self._running = True
-        print(f"[*] 初始全量解析 ...")
-        n = self.parse_once()
-        self.refresh_conversations()
-        print(f"[*] 完成，{n} 条消息。开始监听文件变化 (Ctrl+C 退出)")
+        if self.skip_history and not self._cursors:
+            if self.verbose:
+                print("[*] 初始化实时监听游标（跳过历史消息）...")
+            table_count = self.init_cursors()
+            if self.verbose:
+                print(f"[*] 就绪，已锁定 {table_count} 张会话表。开始监听新消息 (Ctrl+C 退出)")
+            if self.on_ready is not None and not self._stop_event.is_set():
+                try:
+                    self.on_ready(table_count)
+                except Exception:
+                    pass
+        else:
+            if self.verbose:
+                print("[*] 初始全量解析 ...")
+            n = self.parse_once()
+            self.refresh_conversations()
+            if self.verbose:
+                print(f"[*] 完成，{n} 条消息。开始监听文件变化 (Ctrl+C 退出)")
+            if self.on_ready is not None and not self._stop_event.is_set():
+                try:
+                    self.on_ready(len(self._cursors))
+                except Exception:
+                    pass
         try:
-            while self._running:
-                time.sleep(0.5)
+            while self._running and not self._stop_event.is_set():
+                self._stop_event.wait(0.25)
         except KeyboardInterrupt:
             pass
         finally:
             self.stop()
 
     def _on_trigger(self):
-        # 文件变化可能带来新联系人/新会话表，清缓存重新发现
-        self.parser._contacts = None
+        if not self._running or self._stop_event.is_set():
+            return
+        # 文件变化可能带来新会话表，刷新表发现；不清空已有联系人避免并发重读抖动
         self.parser._msg_tables = None
         n = self.parse_once()
         if n:
             self.refresh_conversations()
-            print(f"[*] +{n} 条新消息 ({time.strftime('%H:%M:%S')})")
+            if self.verbose:
+                print(f"[*] +{n} 条新消息 ({time.strftime('%H:%M:%S')})")
 
     def stop(self):
         self._running = False
+        self._stop_event.set()
+        if self._handler is not None:
+            self._handler.cancel()
         if self._observer is not None:
-            self._observer.stop()
-            self._observer.join(timeout=5)
+            try:
+                self._observer.stop()
+                self._observer.join(timeout=5)
+            except Exception:
+                pass
+            self._observer = None
         self._save_state()
