@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 import re
 import sys
@@ -396,67 +397,116 @@ class Backend:
             return out[-limit:]
         return out
 
-    # ---------- 搜索（扫解析产物 messages.jsonl） ----------
+    # ---------- 搜索（直接扫描加密消息库，不依赖先执行 parse） ----------
+
+    @staticmethod
+    def _search_timestamp(message: dict) -> float:
+        value = message.get("timestamp") or 0
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        return value / 1000.0 if value > 1000000000000 else value
+
+    @staticmethod
+    def _search_text(message: dict) -> str:
+        fields = (
+            "content", "title", "desc", "emoji_caption", "emoji_package",
+            "talker", "talker_name", "sender", "sender_name", "file_name",
+        )
+        values = [str(message.get(k) or "") for k in fields]
+        attrs = message.get("media_attrs") or {}
+        if isinstance(attrs, dict):
+            values.extend(str(v or "") for v in attrs.values())
+        return " ".join(values).casefold()
+
+    def _search_database(self, keyword: str, talker: str | None,
+                         type_filter: str | None, limit: int,
+                         cancel=None, progress=None):
+        """Search every Msg_* table and normalize rows exactly like the chat view.
+
+        The old implementation only searched output/messages.jsonl, which is an
+        optional artifact produced by the CLI parser. A fresh GUI installation
+        therefore always returned zero results. This path reads the encrypted
+        mirror directly and works before any full parse/export has run.
+        """
+        heap: list[tuple[tuple[float, int, int], int, dict]] = []
+        seen: set[tuple[str, int]] = set()
+        scanned = 0
+        sequence = 0
+        tables = self.parser._resolve_msg_tables()
+        for rel, table, table_talker in tables:
+            if talker and table_talker != talker:
+                continue
+            if cancel and cancel():
+                return
+            try:
+                conn = self.dec.connect(rel)
+            except Exception:
+                continue
+            try:
+                n2i = self.parser.name2id(rel, conn)
+                sql = (
+                    f'SELECT local_id, server_id, local_type, sort_seq, real_sender_id, '
+                    f'create_time, message_content, packed_info_data FROM "{table}" '
+                    'ORDER BY local_id DESC'
+                )
+                with mute_c_stderr():
+                    rows = conn.execute(sql)
+                    for row in rows:
+                        scanned += 1
+                        if cancel and cancel():
+                            return
+                        if progress and scanned % 1000 == 0:
+                            progress(scanned)
+                        try:
+                            message = self.parser._normalize(rel, table, table_talker, row, n2i)
+                        except Exception:
+                            continue
+                        if talker and message.get("talker") != talker:
+                            continue
+                        mtype = str(message.get("type") or "")
+                        if type_filter:
+                            if type_filter == "emoji":
+                                matches_type = mtype in {"emoji", "appmsg/emoji"}
+                            else:
+                                matches_type = mtype.startswith(type_filter)
+                            if not matches_type:
+                                continue
+                        if keyword and keyword not in self._search_text(message):
+                            continue
+                        key = (rel + ":" + table, int(message.get("local_id") or 0))
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        sequence += 1
+                        rank = (
+                            self._search_timestamp(message),
+                            int(message.get("sort_seq") or 0),
+                            int(message.get("local_id") or 0),
+                        )
+                        item = (rank, sequence, message)
+                        if len(heap) < limit:
+                            heapq.heappush(heap, item)
+                        elif rank > heap[0][0]:
+                            heapq.heapreplace(heap, item)
+            except Exception:
+                # A torn mirror or schema variant should not hide results from
+                # other shards. The next refresh will retry this database.
+                continue
+            finally:
+                conn.close()
+        for _rank, _sequence, message in sorted(heap, key=lambda item: item[0], reverse=True):
+            if cancel and cancel():
+                return
+            yield message
 
     def search(self, keyword: str | None = None, talker: str | None = None,
                type_filter: str | None = None, limit: int = 500,
                cancel=None, progress=None):
-        """在 messages.jsonl 中检索。keyword 为空 = 浏览模式（只按会话/类型过滤）。
-        cancel: callable->bool；progress: callable(行数)。"""
-        path = OUTPUT_DIR / "messages.jsonl"
-        if not path.exists():
-            return
-        kw = (keyword or "").lower()
-        seen = set()
-        count = 0
-        scanned = 0
-        browse: list[dict] | None = [] if not kw else None
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                scanned += 1
-                if cancel and cancel():
-                    return
-                if progress and scanned % 20000 == 0:
-                    progress(scanned)
-                if kw and kw not in line.lower():
-                    continue
-                # 无关键词时的行级粗筛（避免 json 解析全部行）
-                if not kw:
-                    if type_filter and f'"type": "{type_filter}' not in line:
-                        continue
-                    if talker and f'"talker": "{talker}"' not in line:
-                        continue
-                try:
-                    m = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if talker and m.get("talker") != talker:
-                    continue
-                if type_filter and not str(m.get("type", "")).startswith(type_filter):
-                    continue
-                if kw:
-                    text = " ".join(str(m.get(k) or "") for k in
-                                    ("content", "title", "sender_name", "talker_name")).lower()
-                    if kw not in text:
-                        continue
-                key = (m.get("table"), m.get("local_id"))
-                if key in seen:
-                    continue
-                seen.add(key)
-                if browse is not None:
-                    browse.append(m)
-                else:
-                    yield m
-                count += 1
-                if browse is None and count >= limit:
-                    return
-        if browse is not None:
-            # 浏览模式：按时间倒序，取最近 limit 条
-            browse.sort(key=lambda m: m.get("timestamp") or 0, reverse=True)
-            for m in browse[:limit]:
-                if cancel and cancel():
-                    return
-                yield m
+        """Search current encrypted message shards; blank keyword browses recent rows."""
+        kw = (keyword or "").strip().casefold()
+        yield from self._search_database(kw, talker, type_filter, max(1, limit), cancel, progress)
 
     # ---------- 实时 ----------
 
