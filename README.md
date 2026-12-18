@@ -9,6 +9,22 @@
 | macOS | `./run_gui.sh` 或 `python main.py gui`（兼容 `python app.py`） | 三端统一现代 PySide6 界面：自动扫描内存采集全部密钥（免手动点会话、支持 Touch ID 授权）、会话气泡、全文搜索、批量导出（HTML/TXT/CSV/JSON）、实时监听 |
 | Linux、Windows | `python main.py` | 从进程内存提取 SQLCipher 密钥，解析、监听、完整现代 PySide6 图形界面 |
 
+## 界面预览
+
+以下截图使用匿名演示数据生成，联系人、微信号、PID、数据目录和消息内容均已脱敏。截图覆盖密钥状态、会话浏览、批量导出、消息查询、实时监听和运行日志等核心页面。
+
+| 首页状态 | 会话浏览 |
+| --- | --- |
+| ![首页状态](docs/screenshots/home.png) | ![会话浏览](docs/screenshots/conversations.png) |
+
+| 批量导出 | 消息查询 |
+| --- | --- |
+| ![批量导出](docs/screenshots/export.png) | ![消息查询](docs/screenshots/search.png) |
+
+| 实时监听 | 运行日志 |
+| --- | --- |
+| ![实时监听](docs/screenshots/live.png) | ![运行日志](docs/screenshots/log.png) |
+
 不支持旧版 Windows 微信 3.x（`WeChat Files/<wxid>/Msg`）。
 
 ## 小白：macOS 从零跑起来
@@ -52,7 +68,7 @@ pyinstaller --noconfirm --distpath packaging/dist --workpath packaging/build pac
 
 产物是 `packaging/dist/WeChatExport.app`，旁边可以放 `packaging/使用说明-mac.txt`。第一次打开需要在 Finder 里按住 Control 再点「打开」。完全磁盘访问权限要授给这个 App，不是终端。采集密钥仍然要关闭 SIP。
 
-Windows 安装包还没有。`wxwatch.spec` 只能在 Windows 上打出 exe。
+Windows 单文件包使用 `wxwatch.spec` 构建，macOS 安装包使用 `packaging/macos.spec` 构建。最新 Windows 和 macOS 安装包见 GitHub Releases。<https://github.com/esaowandyacob/WeChat-outputer/releases>
 
 装不上依赖时：
 
