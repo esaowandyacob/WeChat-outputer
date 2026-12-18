@@ -3,6 +3,8 @@
 # 在项目根目录执行：
 #   pyinstaller --noconfirm packaging/macos.spec
 
+import os
+import runpy
 import shutil
 import subprocess
 import tempfile
@@ -17,6 +19,12 @@ datas = [
     (str(ROOT / "wxwatch" / "scan_imgkey_mac.c"), "wxwatch"),
 ]
 binaries = []
+if os.environ.get("WXWATCH_BUNDLE_SILK_DECODER"):
+    _silk = Path(os.environ["WXWATCH_BUNDLE_SILK_DECODER"]).resolve(strict=True)
+    if not _silk.is_file() or _silk.name != "silk_v3_decoder":
+        raise ValueError("WXWATCH_BUNDLE_SILK_DECODER must point to silk_v3_decoder")
+    binaries.append((str(_silk), "wxwatch-tools"))
+    datas.append((str(ROOT / "packaging" / "SILK-LICENSES.txt"), "wxwatch-tools"))
 
 # 构建机有 clang 时顺带预编译内存扫描器打入 .app，目标机免装 Xcode Command Line Tools。
 _clang = shutil.which("clang")
@@ -125,7 +133,7 @@ app = BUNDLE(
     info_plist={
         "CFBundleName": "WeChatExport",
         "CFBundleDisplayName": "wxwatch 微信聊天记录工具",
-        "CFBundleShortVersionString": "1.1.0",
+        "CFBundleShortVersionString": runpy.run_path(str(ROOT / "wxwatch" / "__init__.py"))["__version__"],
         "NSHighResolutionCapable": True,
         "LSMinimumSystemVersion": "12.0",
     },

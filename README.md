@@ -124,11 +124,32 @@ HEVC 视频转成 H.264、wxgf 图片转成 JPEG 的结果缓存在 `~/Library/A
 
 - V2 图片密钥在 macOS / Windows / Linux 上均优先从本机 `kvcomm` 统计文件名（`key_<code>_*.statistic` / `key_reportnow_<code>_*.statistic` 等）和 wxid 离线推导：
   `md5(code + wxid)` 前 16 位十六进制字符为 AES 密钥，`code & 0xFF` 为尾段 XOR 密钥（零交互、免提权）。导出或执行 `extract-image-key` 时会自动推导并写入 `config.json`，推导结果会先用本地 V2 图片验证。
-- 部分图片是微信的 `wxgf`（HEVC）格式，语音 SILK 和 HEVC 视频也需要 ffmpeg。
-  密钥页“一键设置依赖”会安装它。从 Finder 启动时，还会查找 `/opt/homebrew/bin`、`/usr/local/bin` 和 `/opt/local/bin`。
+- 部分图片是微信的 `wxgf`（HEVC）格式，HEVC 视频也需要 ffmpeg。从 Finder 启动时，还会查找 `/opt/homebrew/bin`、`/usr/local/bin` 和 `/opt/local/bin`。SILK 语音的依赖见下节。
 - 本地表情缓存用的是另一把未公开的密钥。导出时按消息里的 `cdnurl` / `encrypturl` 从微信 CDN
   下载表情，缓存到 `~/Library/Application Support/WeChatExport/emoji_cache/`。只请求 `*.qq.com`、
   `*.qpic.cn` 地址。不想联网时设置 `WECHAT_EXPORT_OFFLINE=1`，表情只显示 `[表情]`。
+
+## 语音导出（SILK → MP3）
+
+在「导出记录」选择 **HTML**，勾选「同时导出图片 / 表情 / 语音 / 视频 / 文件」后重新导出。工具优先读取本地语音文件，找不到时会查询可读的 `message/media_*.db`；导出后双击 HTML 可直接播放，移动时请把 HTML 和 `media/` 一起带走。
+
+- 用 [kn007/silk-v3-decoder](https://github.com/kn007/silk-v3-decoder) 的原生 `decoder` 将 SILK 解码为 PCM，再由独立的 **LAME**（macOS 可用 `brew install lame`）或带 `libmp3lame` 的 **FFmpeg** 编码为 MP3。LAME 较轻，不需要为语音额外安装 FFmpeg。
+- v1.1.1 的官方 macOS / Windows 安装包内置 **SILK 解码器**，默认可导出可播放的 WAV；若要优先导出 **MP3**，请另外安装 LAME 或 FFmpeg，并确保应用能在 `PATH` 中找到它。应用不会自动下载工具。
+- 从源码运行或自行打包时，可把上游原生解码器重命名为 `silk_v3_decoder`（Windows 为 `silk_v3_decoder.exe`）并放进 `PATH`，或用 `WXWATCH_SILK_DECODER` 指向完整路径。请使用接收「SILK 输入、PCM 输出」的原生 `decoder`，不要指向 `converter.sh` 或 `silk2mp3.exe`。打包时可用 `WXWATCH_BUNDLE_SILK_DECODER` 指向已按上述名称保存的二进制。
+- 在 macOS / Linux 的构建环境中，可按下方命令从固定版本编译原生解码器。macOS 从 Finder 启动时，可将编译好的程序放到 `/opt/homebrew/bin`、`/usr/local/bin` 或 `/opt/local/bin`；如果使用环境变量，请从设置了该变量的终端启动应用。
+
+```bash
+# 在一个独立目录构建，不必把上游源码加入 wxwatch 仓库。
+git clone https://github.com/kn007/silk-v3-decoder.git
+cd silk-v3-decoder
+git checkout 507be6bca8ce1fb977a061481f1d79e8c610e309
+make -C silk lib CFLAGS='-O2 -Iinterface -Isrc -Itest'
+make -C silk decoder CFLAGS='-O2 -Iinterface -Isrc -Itest'
+export WXWATCH_SILK_DECODER="$PWD/silk/decoder"
+# 在同一终端回到 wxwatch 项目，运行 ./run_gui.sh。
+```
+
+已有的 MP3 / WAV / Ogg 不重复转码。若能解码但无法编码 MP3，则导出可播放的 WAV；若没有解码器或解码失败，则保留原始语音并提供下载链接，不影响其它消息导出。若提示语音未能播放且没有原文件，请检查对应媒体库或语音缓存是否可读。转换全程在本机完成。
 
 ## Linux / Windows
 

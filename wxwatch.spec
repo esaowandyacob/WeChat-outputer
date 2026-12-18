@@ -3,6 +3,7 @@
 # 构建：pyinstaller --noconfirm wxwatch.spec
 # Windows 产物带 UAC 管理员清单（uac_admin），双击自动提权——等价 Linux 的 root 要求。
 
+import os as _os
 import sys as _sys
 from pathlib import Path as _Path
 from PyInstaller.utils.hooks import collect_all as _collect_all
@@ -19,6 +20,14 @@ if _icons_dir.is_dir():
         _datas.append((str(_icon_svg), 'assets/icons'))
 
 _binaries = []
+if _os.environ.get('WXWATCH_BUNDLE_SILK_DECODER'):
+    _silk = _Path(_os.environ['WXWATCH_BUNDLE_SILK_DECODER']).resolve(strict=True)
+    _silk_name = 'silk_v3_decoder.exe' if _sys.platform == 'win32' else 'silk_v3_decoder'
+    if not _silk.is_file() or _silk.name != _silk_name:
+        raise ValueError(f'WXWATCH_BUNDLE_SILK_DECODER must point to {_silk_name}')
+    _binaries.append((str(_silk), 'wxwatch-tools'))
+    _datas.append((str(_ROOT / 'packaging' / 'SILK-LICENSES.txt'), 'wxwatch-tools'))
+
 _hiddenimports = [
     'wxwatch',
     'wxwatch.avatar',

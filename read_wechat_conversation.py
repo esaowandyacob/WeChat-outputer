@@ -32,7 +32,6 @@ import tempfile
 import threading
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
-import wave
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,6 +39,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Protocol, Sequenc
 from xml.etree import ElementTree
 
 from cccryptor_probe import DEFAULT_KEY_PATH, KeyRecord, load_key_records, normalize_key_hex
+from wxwatch.voice import VoiceTranscoder, normalize_audio_bytes
 
 
 MESSAGE_FILE_RE = re.compile(r"^message_(\d+)\.db$", re.IGNORECASE)
@@ -57,8 +57,6 @@ SYSTEM_CONVERSATION_IDS = {
     "weixin",
 }
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
-SILK_MAGIC = b"#!SILK_V3"
-WECHAT_SILK_MAGIC = b"\x02#!SILK_V3"
 PLAYABLE_AUDIO_MIMES = frozenset({"audio/wav", "audio/x-wav", "audio/mpeg", "audio/ogg", "audio/mp4", "audio/webm"})
 SQLCIPHER_PAGE_SIZE = 4096
 SQLCIPHER_HMAC_SIZE = 64
@@ -1259,74 +1257,12 @@ def classify_message(
     return "[未知消息]", link_url, link_title, link_description, link_source
 
 
-# 规范化语音字节并识别浏览器可播放格式。
-def normalize_audio_bytes(data: bytes) -> tuple[bytes, str, str, bool]:
-    if data.startswith(WECHAT_SILK_MAGIC) or (len(data) > len(SILK_MAGIC) and data[1:].startswith(SILK_MAGIC)):
-        return data[1:], "audio/silk", ".silk", False
-    if data.startswith(SILK_MAGIC):
-        return data, "audio/silk", ".silk", False
-    if data.startswith(b"RIFF") and b"WAVE" in data[:16]:
-        return data, "audio/wav", ".wav", True
-    if data.startswith(b"ID3") or data[0:2] in {b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"}:
-        return data, "audio/mpeg", ".mp3", True
-    if data.startswith(b"OggS"):
-        return data, "audio/ogg", ".ogg", True
-    return data, "application/octet-stream", ".bin", False
-
-
-# 使用可选 pysilk 或 ffmpeg 将 SILK 转换为浏览器可播放 WAV。
 def decode_silk_to_wav(data: bytes) -> bytes | None:
-    silk_data, _mime, _extension, _playable = normalize_audio_bytes(data)
-    if not silk_data.startswith(SILK_MAGIC):
-        return data if _playable else None
-    try:
-        pysilk = importlib.import_module("pysilk")
-        decoder = getattr(pysilk, "decode", None)
-        if callable(decoder):
-            pcm = decoder(silk_data)
-            if isinstance(pcm, tuple):
-                pcm = pcm[0]
-            if isinstance(pcm, (bytes, bytearray)):
-                output = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
-                output_path = Path(output.name)
-                output.close()
-                try:
-                    with wave.open(str(output_path), "wb") as wav_file:
-                        wav_file.setnchannels(1)
-                        wav_file.setsampwidth(2)
-                        wav_file.setframerate(24000)
-                        wav_file.writeframes(bytes(pcm))
-                    return output_path.read_bytes()
-                finally:
-                    output_path.unlink(missing_ok=True)
-    except Exception:
-        pass
-    from wxwatch.imagedat import _ffmpeg_path
-
-    ffmpeg = _ffmpeg_path()
-    if not ffmpeg:
-        return None
-    with tempfile.TemporaryDirectory(prefix="wechat-silk-") as temporary:
-        root = Path(temporary)
-        source = root / "voice.silk"
-        target = root / "voice.wav"
-        source.write_bytes(silk_data)
-        try:
-            completed = subprocess.run(
-                [ffmpeg, "-v", "error", "-y", "-f", "silk", "-i", str(source), str(target)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=30,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        if completed.returncode == 0 and target.is_file():
-            try:
-                return target.read_bytes()
-            except OSError:
-                return None
-    return None
+    """兼容接口：用 SILK 解码器生成 WAV；已可播放的音频原样返回。"""
+    _, _, extension, playable = normalize_audio_bytes(data)
+    if playable:
+        return data
+    return VoiceTranscoder().decode_wav(data) if extension == ".silk" else None
 
 
 # 根据相对/绝对文件名生成不会越出导出目录的安全文件名。
@@ -2473,6 +2409,9 @@ def media_records_from_path(message_id: int, path: Path) -> list[MediaRecord]:
         data = _browser_video_bytes(path)
     except OSError:
         return []
+    if normalize_audio_bytes(data)[2] != ".bin" or path.suffix.casefold() in {".aud", ".silk", ".amr"}:
+        audio, mime, extension, playable = VoiceTranscoder().prepare(data)
+        return [MediaRecord(message_id, "voice", mime, f"voice_{message_id}{extension}", audio, str(path), playable)]
     if path.suffix.casefold() == ".dat" or data[:6] in {b"\x07\x08V1\x08\x07", b"\x07\x08V2\x08\x07"}:
         decoded = _decode_wechat_dat(path)
         if decoded:
@@ -3238,8 +3177,11 @@ class WeChatReader:
         conversation_id: str,
         databases: Iterable[DatabaseBackend],
     ) -> None:
+        transcoder = None
         for message in messages:
             if message.message_type not in {34, 53}:
+                continue
+            if any(item.media_type == "voice" and item.playable for item in message.media):
                 continue
             raw_data: bytes | None = None
             for database in databases:
@@ -3257,11 +3199,13 @@ class WeChatReader:
                     break
             if not raw_data:
                 continue
-            normalized, mime, extension, playable = normalize_audio_bytes(raw_data)
-            if not playable and normalized.startswith(SILK_MAGIC):
-                wav_data = decode_silk_to_wav(normalized)
-                if wav_data:
-                    normalized, mime, extension, playable = wav_data, "audio/wav", ".wav", True
+            if transcoder is None:
+                transcoder = VoiceTranscoder()
+            normalized, mime, extension, playable = transcoder.prepare(raw_data)
+            if any(item.media_type == "voice" for item in message.media):
+                if not playable:
+                    continue
+                message.media[:] = [item for item in message.media if item.media_type != "voice"]
             message.media.append(
                 MediaRecord(
                     message_id=message.local_id,
@@ -3659,11 +3603,13 @@ def render_message_html(
         playable = bool(item.get("playable", False)) or str(item.get("mime_type", "")).casefold() in PLAYABLE_AUDIO_MIMES
         is_voice = media_type in {"voice", "audio"}
         if is_voice and playable and relative:
-            body.append(f'<audio controls src="{relative}"></audio>')
+            body.append(f'<audio controls preload="none" src="{relative}"></audio>')
         elif media_type == "image" and relative:
             body.append(f'<img class="message-image" loading="lazy" src="{relative}" alt="图片">')
         elif media_type == "video" and relative:
             body.append(f'<video class="message-video" controls preload="metadata" src="{relative}"></video>')
+        elif is_voice and relative:
+            body.append(f'<a class="media-placeholder" href="{relative}" download>语音不可直接播放 · 下载原文件</a>')
         elif is_voice:
             body.append(f'<span class="media-placeholder">{_inline_icon("voice")}语音不可播放</span>')
         elif media_type == "image":

@@ -1,0 +1,74 @@
+name: Windows release build
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      QT_QPA_PLATFORM: offscreen
+      WECHAT_EXPORT_OFFLINE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - name: Verify release tag and install dependencies
+        shell: pwsh
+        run: |
+          $version = python -c "from wxwatch import __version__; print(__version__)"
+          if ($env:GITHUB_REF_NAME -ne "v$version") { throw 'Release tag does not match the app version' }
+          python -m pip install -r requirements.txt pytest pyinstaller==6.22.3
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/checkout@v4
+        with:
+          repository: kn007/silk-v3-decoder
+          ref: 507be6bca8ce1fb977a061481f1d79e8c610e309
+          path: silk-upstream
+          persist-credentials: false
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: make mingw-w64-ucrt-x86_64-gcc
+      - name: Compile the SILK tools from source
+        shell: msys2 {0}
+        run: |
+          set -e
+          flags='-O2 -Iinterface -Isrc -Itest'
+          make -C silk-upstream/silk -j2 lib CFLAGS="$flags"
+          make -C silk-upstream/silk decoder.exe encoder.exe EXESUFFIX=.exe CFLAGS="$flags" LDFLAGS='-L./ -static'
+          cp silk-upstream/silk/decoder.exe silk-upstream/silk/silk_v3_decoder.exe
+      - name: Verify SILK conversion and GUI export
+        shell: pwsh
+        run: |
+          $env:WXWATCH_SILK_DECODER = (Resolve-Path silk-upstream/silk/silk_v3_decoder.exe).Path
+          $env:WXWATCH_TEST_SILK_ENCODER = (Resolve-Path silk-upstream/silk/encoder.exe).Path
+          python -m pytest -q tests/test_voice.py tests/test_gui_export.py tests/test_updater.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package and check the Windows executable
+        shell: pwsh
+        run: |
+          $env:WXWATCH_BUNDLE_SILK_DECODER = (Resolve-Path silk-upstream/silk/silk_v3_decoder.exe).Path
+          python -m PyInstaller --noconfirm wxwatch.spec
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $archive = pyi-archive_viewer -rl dist/wxwatch.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($archive -match 'silk_v3_decoder\.exe') -or -not ($archive -match 'SILK-LICENSES\.txt')) {
+            throw 'Bundled SILK decoder or its license missing'
+          }
+          Move-Item dist/wxwatch.exe "dist/wxwatch-${env:GITHUB_REF_NAME}-win-x64.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wxwatch-win-x64
+          path: dist/wxwatch-*-win-x64.exe
+          if-no-files-found: error

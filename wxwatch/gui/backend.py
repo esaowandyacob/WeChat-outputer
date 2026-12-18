@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import time
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 from wxwatch.decryptor import Decryptor, mute_c_stderr
@@ -118,6 +120,37 @@ class Backend:
         return present
 
     # ---------- 媒体解码 ----------
+
+    @contextmanager
+    def open_voice_lookup(self):
+        """Reuse media-shard connections for one export, on its worker thread."""
+        from wxwatch.decryptor import sqlite
+        from wxwatch.voice import VoiceIndex
+
+        with ExitStack() as stack:
+            indexes = None
+
+            def lookup(msg: dict) -> bytes | None:
+                nonlocal indexes
+                if indexes is None:
+                    indexes = []
+                    for rel in sorted(self.dec.keys):
+                        if not re.fullmatch(r"message/media_\d+\.db", rel, re.IGNORECASE):
+                            continue
+                        try:
+                            conn = stack.enter_context(closing(self.dec.connect(rel)))
+                            indexes.append(VoiceIndex(conn))
+                        except (sqlite.DatabaseError, OSError):
+                            continue
+                for index in indexes:
+                    try:
+                        if data := index.lookup(msg):
+                            return data
+                    except sqlite.DatabaseError:
+                        continue
+                return None
+
+            yield lookup
 
     def image_keys(self) -> tuple[bytes | None, int | None]:
         if getattr(self, "_img_keys", None) is None:

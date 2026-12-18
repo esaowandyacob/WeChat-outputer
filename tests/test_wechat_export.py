@@ -6,6 +6,7 @@ import datetime
 import hashlib
 import io
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -478,9 +479,10 @@ def test_export_pdf_and_txt(tmp_path: Path) -> None:
     text_path = export_model(model, "txt", tmp_path / "txt")
     assert text_path.name == "chat.txt"
     assert "文章标题" in text_path.read_text(encoding="utf-8")
-    extracted = subprocess.run(["pdftotext", str(pdf_path), "-"], capture_output=True, text=True)
-    if extracted.returncode == 0:
-        assert "文章标题" in extracted.stdout
+    if shutil.which("pdftotext"):
+        extracted = subprocess.run(["pdftotext", str(pdf_path), "-"], capture_output=True, text=True)
+        if extracted.returncode == 0:
+            assert "文章标题" in extracted.stdout
         assert "2023-11-15 06:13:20" in extracted.stdout
 
 

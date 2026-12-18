@@ -9,7 +9,9 @@ import html
 import json
 import re
 import shutil
+from contextlib import nullcontext
 from pathlib import Path
+from urllib.parse import quote
 
 from PySide6.QtCore import QDate, Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
@@ -40,6 +42,7 @@ from wxwatch.gui import logbus
 from wxwatch.gui.backend import msg_preview
 from wxwatch.gui.style import ACCENT
 from wxwatch.gui.widgets import make_button, make_step_badge
+from wxwatch.voice import AUDIO_EXTENSIONS, MAX_VOICE_BYTES, VoiceTranscoder, normalize_audio_bytes
 
 _ILLEGAL_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _SYSTEM_TALKERS = frozenset({
@@ -108,14 +111,23 @@ def _emoji_media_key(msg: dict) -> str:
     return f"emoji:{md5_val}" if md5_val else ""
 
 
+def _voice_media_key(msg: dict) -> str:
+    fields = ("talker", "server_id", "local_id", "timestamp", "db", "table")
+    return "voice:" + json.dumps([msg.get(field) for field in fields], ensure_ascii=False)
+
+
 def _export_rows(msgs: list[dict], media_rel_map: dict[str, str] | None = None):
     media_rel_map = media_rel_map or {}
     for m in msgs:
         mtype = str(m.get("type") or "")
         is_emoji = mtype in ("emoji", "appmsg/emoji")
         rel_medias: list[str] = []
-        for p in m.get("media_files") or []:
-            rel_medias.append(media_rel_map.get(p, p))
+        voice = media_rel_map.get(_voice_media_key(m)) if mtype == "voice" else None
+        if voice:
+            rel_medias.append(voice)
+        else:
+            for p in m.get("media_files") or []:
+                rel_medias.append(media_rel_map.get(p, p))
         if is_emoji:
             ekey = _emoji_media_key(m)
             if ekey and ekey in media_rel_map:
@@ -141,6 +153,7 @@ def _export_rows(msgs: list[dict], media_rel_map: dict[str, str] | None = None):
             "file": finfo.get("name") or "",
             "media": "; ".join(rel_medias),
             "media_list": rel_medias,
+            "voice": voice,
             "raw": raw_row,
         }
 
@@ -197,6 +210,7 @@ def write_export_file(
             ".row.sent .bubble{background:#95ec69;border:1px solid #82dc55;border-top-right-radius:4px}"
             ".bubble.media-only{background:transparent;border:none;box-shadow:none;padding:2px}"
             ".t{color:#059669;font-size:12px;margin-top:4px}"
+            "audio{display:block;width:280px;max-width:100%;margin-top:6px}"
             ".img{max-width:320px;max-height:320px;border-radius:10px;border:1px solid #e5e8ef;display:block;background:#fff}"
             ".emoji{max-width:140px;max-height:140px;border-radius:10px;display:block;background:rgba(255,255,255,.85);"
             "border:1px solid #e5e8ef;padding:2px}"
@@ -211,7 +225,13 @@ def write_export_file(
             for mp in r["media_list"]:
                 low = mp.lower()
                 esc = html.escape(mp)
-                if low.endswith(img_exts) and not Path(mp).is_absolute():
+                if mp == r["voice"] and not Path(mp).is_absolute():
+                    href = html.escape(quote(mp, safe="/"), quote=True)
+                    if Path(mp).suffix.lower() in AUDIO_EXTENSIONS:
+                        media_html += f"<audio controls preload='none' src='{href}'></audio>"
+                    else:
+                        media_html += f"<div class='t'><a href='{href}' download>语音不可直接播放 · 下载原文件</a></div>"
+                elif low.endswith(img_exts) and not Path(mp).is_absolute():
                     img_cls = "emoji" if r["is_emoji"] else "img"
                     alt = html.escape(str(r["content"] or "[表情]" if r["is_emoji"] else "[图片]"))
                     media_html += f"<a href='{esc}' target='_blank'><img class='{img_cls}' src='{esc}' alt='{alt}' loading='lazy'></a>"
@@ -255,20 +275,73 @@ def _write_html_index(out_dir: Path, exported: list[tuple[str, str, int]], time_
     return idx
 
 
+def _voice_source(msg: dict, lookup) -> bytes | None:
+    fallback = None
+    for path in msg.get("media_files") or []:
+        try:
+            with Path(path).open("rb") as file:
+                data = file.read(MAX_VOICE_BYTES + 1)
+        except OSError:
+            continue
+        if not data or len(data) > MAX_VOICE_BYTES:
+            continue
+        if normalize_audio_bytes(data)[2] != ".bin":
+            return data
+        if fallback is None:
+            fallback = data
+    return lookup(msg) or fallback
+
+
 def _export_media_for_messages(
+    msgs: list[dict], media_dir: Path, rel_prefix: str,
+    image_key: bytes | None, xor_key: int | None, backend=None, *, cancel=lambda: False,
+) -> tuple[dict[str, str], int]:
+    open_lookup = getattr(backend, "open_voice_lookup", None)
+    context = open_lookup() if open_lookup else nullcontext(lambda _msg: None)
+    with context as lookup:
+        return _copy_media(msgs, media_dir, rel_prefix, image_key, xor_key, backend, lookup, cancel)
+
+
+def _copy_media(
     msgs: list[dict],
     media_dir: Path,
     rel_prefix: str,
     image_key: bytes | None,
     xor_key: int | None,
-    backend=None,
+    backend,
+    lookup,
+    cancel,
 ) -> tuple[dict[str, str], int]:
-    """把消息关联的图片/表情/视频/文件导出到 media_dir；.dat 图片自动解密，表情自动解析并缓存。"""
+    """导出媒体，SILK 优先转为 MP3。"""
     from wxwatch.imagedat import decode_dat
 
     rel_map: dict[str, str] = {}
+    voice_cache: dict[str, str] = {}
+    transcoder = None
     count = 0
     for m in msgs:
+        if cancel():
+            break
+        if m.get("type") == "voice":
+            key = _voice_media_key(m)
+            if key in rel_map or not (source := _voice_source(m, lookup)):
+                continue
+            digest = hashlib.sha256(source).hexdigest()
+            if digest not in voice_cache:
+                if transcoder is None:
+                    transcoder = VoiceTranscoder(cancel=cancel)
+                data, _, extension, _ = transcoder.prepare(source)
+                if cancel():
+                    break
+                name = f"voice_{digest}{extension}"
+                media_dir.mkdir(parents=True, exist_ok=True)
+                target = media_dir / name
+                if not target.is_file():
+                    target.write_bytes(data)
+                    count += 1
+                voice_cache[digest] = f"{rel_prefix}{name}"
+            rel_map[key] = voice_cache[digest]
+            continue
         for p in list(m.get("media_files") or []):
             if p in rel_map:
                 continue
@@ -386,6 +459,7 @@ class _BatchExportWorker(QThread):
         errors: list[str] = []
         total_msgs = 0
         total_media = 0
+        unplayable_voice = 0
         multiple = total > 1
         has_time_filter = self.start_ts is not None or self.end_ts is not None
         used_names: set[str] = set()
@@ -440,11 +514,19 @@ class _BatchExportWorker(QThread):
                 media_rel_map: dict[str, str] = {}
                 if self.copy_media:
                     media_rel_map, n_media = _export_media_for_messages(
-                        msgs, media_dir, rel_prefix, image_key, xor_key, backend=self.backend
+                        msgs, media_dir, rel_prefix, image_key, xor_key, backend=self.backend,
+                        cancel=lambda: self._cancel,
                     )
-                    total_media += n_media
-
+                    if self._cancel:
+                        break
                 write_export_file(msgs, out_path, self.fmt, title, media_rel_map=media_rel_map)
+                if self.copy_media:
+                    total_media += n_media
+                    unplayable_voice += sum(
+                        m.get("type") == "voice" and
+                        Path(media_rel_map.get(_voice_media_key(m), "")).suffix.lower() not in AUDIO_EXTENSIONS
+                        for m in msgs
+                    )
                 exported_files.append(str(out_path))
                 total_msgs += len(msgs)
                 if self.fmt == "html":
@@ -468,6 +550,7 @@ class _BatchExportWorker(QThread):
             "index_path": index_path,
             "total_msgs": total_msgs,
             "total_media": total_media,
+            "unplayable_voice": unplayable_voice,
             "skipped": skipped,
             "errors": errors,
             "out_dir": str(self.out_dir),
@@ -660,7 +743,7 @@ class ExportPage(QWidget):
         # 媒体选项独立一行，避免窄屏截断
         media_row = QHBoxLayout()
         media_row.setSpacing(8)
-        self.media_check = QCheckBox("同时导出图片 / 表情 / 视频 / 文件（V2 图片自动解密，表情自动解析）")
+        self.media_check = QCheckBox("同时导出图片 / 表情 / 语音 / 视频 / 文件（SILK 语音优先转为 MP3）")
         media_row.addWidget(self.media_check)
         media_row.addStretch(1)
         cl.addLayout(media_row)
@@ -989,6 +1072,8 @@ class ExportPage(QWidget):
             parts.append(f"导出媒体 {total_media} 个")
         if skipped:
             parts.append(f"跳过 {len(skipped)} 个该时间段无消息的会话")
+        if result.get("unplayable_voice"):
+            parts.append(f"{result['unplayable_voice']} 条语音未能播放（请检查媒体库和 SILK 解码器）")
         if errors:
             parts.append(f"失败 {len(errors)} 个")
         prefix = "⚠️ 已停止：" if result["cancelled"] else ("✅ 完成：" if not errors else "⚠️ 部分完成：")

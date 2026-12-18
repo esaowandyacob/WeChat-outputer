@@ -19,4 +19,9 @@ wxwatch · 微信聊天记录工具（macOS）
 - 首次进入点击「开始扫描」，在系统弹出的管理员认证框中使用 Touch ID 或输入开机密码
 - 等待几秒自动扫完内存并解析消息后，自动进入主界面
 
+语音导出：
+- 选择 HTML 并勾选「同时导出图片 / 表情 / 语音 / 视频 / 文件」。
+- 本包内置 SILK 解码器，可导出浏览器能播放的 WAV。如想优先导出 MP3，另装 LAME（brew install lame）或带 libmp3lame 的 FFmpeg。
+- 复制导出结果时请一起保留 HTML 和 media/ 目录。第三方许可见 SILK-LICENSES.txt。
+
 所有密钥和缓存默认保存在本机 ~/Library/Application Support/WeChatExport/，不会上传任何数据。
