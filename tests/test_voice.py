@@ -43,7 +43,7 @@ def test_transcoder_prefers_lame_and_cleans_temporary_pcm(monkeypatch):
             assert (cwd / "in.silk").read_bytes() == SILK
             (cwd / "out.pcm").write_bytes(b"\x00\x00" * 480)
         else:
-            assert args[0] == "/test/lame" and args[-2:] == ["out.pcm", "out.mp3"]
+            assert Path(args[0]).name == "lame" and args[-2:] == ["out.pcm", "out.mp3"]
             (cwd / "out.mp3").write_bytes(MP3)
         return True
 
@@ -113,7 +113,7 @@ def test_modern_html_exports_voice_from_db_and_local_file(tmp_path, monkeypatch)
     out = tmp_path / "mp3"
     mapping, count = _export_media_for_messages(messages, out / "media", "media/", None, None, backend)
     write_export_file(messages, out / "index.html", "html", "语音测试", mapping)
-    html = (out / "index.html").read_text()
+    html = (out / "index.html").read_text(encoding="utf-8")
     assert count == html.count("<audio controls preload='none'") == 2
     assert str(path) not in html
     for rel in mapping.values():
@@ -124,7 +124,7 @@ def test_modern_html_exports_voice_from_db_and_local_file(tmp_path, monkeypatch)
     out = tmp_path / "fallback"
     mapping, count = _export_media_for_messages(messages, out / "media", "media/", None, None, backend)
     write_export_file(messages, out / "index.html", "html", "语音测试", mapping)
-    html = (out / "index.html").read_text()
+    html = (out / "index.html").read_text(encoding="utf-8")
     assert count == html.count("下载原文件") == 2
     assert "<audio" not in html
     assert {p.read_bytes() for p in (out / "media").glob("*.silk")} == {SILK, SILK + PACKET}
@@ -171,5 +171,5 @@ def test_legacy_html_uses_mp3_for_local_silk(tmp_path: Path, monkeypatch):
         MessageRecord(1, "1", "2026-12-18 12:00:00", "demo", "示例联系人", 34, "[语音]", media=media)
     ])
     html = export_html(model, tmp_path / "legacy")
-    assert '<audio controls preload="none"' in html.read_text()
+    assert '<audio controls preload="none"' in html.read_text(encoding="utf-8")
     assert [p.read_bytes() for p in html.parent.rglob("*.mp3")] == [MP3]
