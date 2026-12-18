@@ -46,7 +46,9 @@ jobs:
           set -e
           flags='-O2 -Iinterface -Isrc -Itest'
           make -C silk-upstream/silk -j2 lib CFLAGS="$flags"
-          make -C silk-upstream/silk decoder.exe encoder.exe EXESUFFIX=.exe CFLAGS="$flags" LDFLAGS='-L./ -static'
+          # Override the upstream link command: its target already includes .exe.
+          make -C silk-upstream/silk decoder.exe encoder.exe EXESUFFIX=.exe CFLAGS="$flags" \
+            LDFLAGS='-L./ -static' 'LINK.o.cmdline=$(LINK.o) $^ $(LDLIBS) -o $@'
           cp silk-upstream/silk/decoder.exe silk-upstream/silk/silk_v3_decoder.exe
       - name: Verify SILK conversion and GUI export
         shell: pwsh
