@@ -25,6 +25,27 @@ from wxwatch.gui.widgets import TypeBadge, make_table
 MAX_ROWS = 500
 _FLUSH_INTERVAL_MS = 50
 _FLUSH_BATCH_SIZE = 25
+_DAEMON_POLL_MS = 400
+
+
+class _DaemonControlWorker(QThread):
+    done = Signal(str, object)  # action ('start' | 'stop'), result dict | bool
+    failed = Signal(str, str)   # action, error_msg
+
+    def __init__(self, backend, action: str):
+        super().__init__()
+        self.backend = backend
+        self.action = action
+
+    def run(self):
+        try:
+            if self.action == "start":
+                res = self.backend.start_daemon()
+            else:
+                res = self.backend.stop_daemon()
+            self.done.emit(self.action, res)
+        except Exception as exc:
+            self.failed.emit(self.action, str(exc))
 
 
 class _LiveWorker(QThread):
@@ -83,10 +104,18 @@ class LivePage(QWidget):
         super().__init__()
         self.main = main
         self._worker: _LiveWorker | None = None
+        self._ctl_workers: list[_DaemonControlWorker] = []
+        self._daemon_store = None
+        self._daemon_attached = False
+        self._daemon_seq = 0
+        self._daemon_poll_ticks = 0
         self._pending: deque[dict] = deque(maxlen=MAX_ROWS)
         self._flush_timer = QTimer(self)
         self._flush_timer.setInterval(_FLUSH_INTERVAL_MS)
         self._flush_timer.timeout.connect(self._flush_pending)
+        self._daemon_timer = QTimer(self)
+        self._daemon_timer.setInterval(_DAEMON_POLL_MS)
+        self._daemon_timer.timeout.connect(self._poll_daemon)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 18, 24, 18)
@@ -104,12 +133,17 @@ class LivePage(QWidget):
         self.status = QLabel("未启动")
         self.status.setStyleSheet("font-weight:700; font-size:14px;")
         self.count_label = QLabel("0 条新消息", objectName="summaryPill")
-        self.btn = QPushButton("开始监听")
+        self.daemon_btn = QPushButton("开启后台守护")
+        self.daemon_btn.setToolTip("启动独立无 GUI 守护进程，关闭本窗口后仍在后台持续监听入库")
+        self.daemon_btn.clicked.connect(self.toggle_daemon)
+        self.btn = QPushButton("窗口内监听")
+        self.btn.setToolTip("仅在当前主窗口运行期间临时监听，关闭窗口自动停止")
         self.btn.clicked.connect(self.toggle)
         top.addWidget(self.dot)
         top.addWidget(self.status)
         top.addStretch(1)
         top.addWidget(self.count_label)
+        top.addWidget(self.daemon_btn)
         top.addWidget(self.btn)
         cl.addLayout(top)
 
@@ -135,7 +169,8 @@ class LivePage(QWidget):
         cl.addLayout(frow)
 
         tip = QLabel(
-            "监听微信数据库文件变化，自动跳过历史聊天记录，仅实时显示启动后收到的新消息。保持微信运行即可。"
+            "支持「开启后台守护」脱离主窗口独立常驻运行（关闭主客户端后继续监听入库，为防撤回等后台能力提供实时流），"
+            "也可使用「窗口内监听」仅在当前界面临时预览。"
         )
         tip.setProperty("muted", True)
         tip.setWordWrap(True)
@@ -154,6 +189,7 @@ class LivePage(QWidget):
     def on_show(self):
         if self.chat_combo.count() == 0:
             self._fill_chats()
+        self.sync_daemon_state()
 
     def on_backend_changed(self):
         cur = self.chat_combo.currentData()
@@ -162,6 +198,7 @@ class LivePage(QWidget):
         i = self.chat_combo.findData(cur)
         if i >= 0:
             self.chat_combo.setCurrentIndex(i)
+        self.sync_daemon_state()
 
     def _fill_chats(self):
         self.chat_combo.addItem("全部会话", None)
@@ -179,11 +216,165 @@ class LivePage(QWidget):
 
     # ---------- 监听控制 ----------
 
-    def _repolish_btn(self):
-        st = self.btn.style()
+    @staticmethod
+    def _repolish_widget(widget: QWidget):
+        st = widget.style()
         if st:
-            st.unpolish(self.btn)
-            st.polish(self.btn)
+            st.unpolish(widget)
+            st.polish(widget)
+
+    def _repolish_btn(self):
+        self._repolish_widget(self.btn)
+
+    # ---------- 独立后台守护连接与启停 ----------
+
+    def _close_daemon_store(self):
+        if self._daemon_store is not None:
+            try:
+                self._daemon_store.close()
+            except Exception:
+                pass
+            self._daemon_store = None
+
+    def _detach_daemon_view(self, *, update_ui: bool = True):
+        self._daemon_timer.stop()
+        self._daemon_attached = False
+        self._close_daemon_store()
+        if update_ui:
+            self.daemon_btn.setEnabled(True)
+            self.daemon_btn.setText("开启后台守护")
+            self.daemon_btn.setProperty("danger", False)
+            self._repolish_widget(self.daemon_btn)
+            self.btn.setEnabled(True)
+            if not (self._worker and self._worker.isRunning()):
+                self.dot.setStyleSheet("color:#94A3B8; font-size:15px;")
+                self.status.setText("未启动")
+
+    def _attach_daemon_view(self, st: dict):
+        b = self.main.backend
+        if not b:
+            return
+        if self._worker and self._worker.isRunning():
+            self.stop()
+        if self._daemon_store is None:
+            self._daemon_store = b.open_daemon_store()
+        # 首次挂载时回填后台最近捕获的消息，之后仅按 _daemon_seq 增量拉取
+        if self._daemon_seq == 0:
+            recent = self._daemon_store.fetch_recent(limit=100)
+            for seq, msg in recent:
+                self._daemon_seq = max(self._daemon_seq, seq)
+                self._enqueue(msg)
+            if not recent:
+                self._daemon_seq = self._daemon_store.latest_seq()
+        self._daemon_attached = True
+        if not self._flush_timer.isActive():
+            self._flush_timer.start()
+        if not self._daemon_timer.isActive():
+            self._daemon_timer.start()
+        self._apply_daemon_status_label(st)
+        self.daemon_btn.setEnabled(True)
+        self.daemon_btn.setText("停止后台守护")
+        self.daemon_btn.setProperty("danger", True)
+        self._repolish_widget(self.daemon_btn)
+        self.btn.setEnabled(False)
+
+    def _apply_daemon_status_label(self, st: dict):
+        pid = st.get("pid") or "?"
+        tables = st.get("locked_tables") or 0
+        self.dot.setStyleSheet("color:#07C160; font-size:15px;")
+        self.status.setText(
+            f"后台守护运行中（PID {pid} · 已锁定 {tables} 表 · 关闭窗口继续运行）"
+        )
+
+    def sync_daemon_state(self):
+        b = self.main.backend
+        if not b:
+            return
+        try:
+            st = b.daemon_status()
+        except Exception:
+            return
+        if st.get("running"):
+            if not self._daemon_attached:
+                logbus.log(f"已连接到运行中的后台守护（PID {st.get('pid')}）")
+            self._attach_daemon_view(st)
+        elif self._daemon_attached:
+            self._detach_daemon_view(update_ui=True)
+
+    def _poll_daemon(self):
+        b = self.main.backend
+        if not b or not self._daemon_attached:
+            return
+        if self._daemon_store is None:
+            try:
+                self._daemon_store = b.open_daemon_store()
+            except Exception:
+                return
+        try:
+            rows = self._daemon_store.fetch_since(self._daemon_seq, limit=100)
+        except Exception:
+            return
+        for seq, msg in rows:
+            self._daemon_seq = max(self._daemon_seq, seq)
+            self._enqueue(msg)
+        self._daemon_poll_ticks += 1
+        if self._daemon_poll_ticks % 5 == 0:
+            try:
+                st = b.daemon_status()
+            except Exception:
+                return
+            if st.get("running"):
+                self._apply_daemon_status_label(st)
+            else:
+                logbus.log("检测到后台守护进程已停止")
+                self._detach_daemon_view(update_ui=True)
+
+    def toggle_daemon(self):
+        b = self.main.backend
+        if not b:
+            self.status.setText("后端未就绪（先到 主页 检查密钥）")
+            return
+        if any(w.isRunning() for w in self._ctl_workers):
+            return
+        action = "stop" if self._daemon_attached or b.daemon_status().get("running") else "start"
+        self.daemon_btn.setEnabled(False)
+        if action == "start":
+            self.dot.setStyleSheet("color:#F59E0B; font-size:15px;")
+            self.status.setText("正在挂载独立后台守护进程…")
+            self.daemon_btn.setText("启动中…")
+        else:
+            self.status.setText("正在停止后台守护进程…")
+            self.daemon_btn.setText("停止中…")
+        worker = _DaemonControlWorker(b, action)
+        self._ctl_workers.append(worker)
+        worker.done.connect(self._on_daemon_ctl_done)
+        worker.failed.connect(self._on_daemon_ctl_failed)
+        worker.finished.connect(lambda w=worker: self._cleanup_ctl_worker(w))
+        worker.start()
+
+    def _cleanup_ctl_worker(self, worker: _DaemonControlWorker):
+        if worker in self._ctl_workers:
+            self._ctl_workers.remove(worker)
+        worker.deleteLater()
+
+    def _on_daemon_ctl_done(self, action: str, res: object):
+        if action == "start" and isinstance(res, dict):
+            logbus.log(f"独立后台守护已启动（PID {res.get('pid')}，锁定 {res.get('locked_tables')} 张表）")
+            self._attach_daemon_view(res)
+        else:
+            logbus.log("独立后台守护已停止")
+            self._detach_daemon_view(update_ui=True)
+
+    def _on_daemon_ctl_failed(self, action: str, err: str):
+        self.daemon_btn.setEnabled(True)
+        logbus.log(f"后台守护{('启动' if action == 'start' else '停止')}失败：{err}")
+        self.sync_daemon_state()
+        if not self._daemon_attached:
+            self.daemon_btn.setText("开启后台守护")
+            self.daemon_btn.setProperty("danger", False)
+            self._repolish_widget(self.daemon_btn)
+            self.dot.setStyleSheet("color:#EF4444; font-size:15px;")
+            self.status.setText(f"后台守护出错: {err}")
 
     def toggle(self):
         if self._worker and self._worker.isRunning():
@@ -226,7 +417,7 @@ class LivePage(QWidget):
             self._worker = None
         self.dot.setStyleSheet("color:#94A3B8; font-size:15px;")
         self.status.setText("已停止")
-        self.btn.setText("开始监听")
+        self.btn.setText("窗口内监听")
         self.btn.setProperty("danger", False)
         self._repolish_btn()
         logbus.log(f"实时监听已停止（本次上屏 {self._count} 条）")
@@ -334,4 +525,10 @@ class LivePage(QWidget):
         self.stop()
 
     def on_close(self):
+        # 关闭主窗口时仅断开显示层轮询与窗口内临时线程，绝不终止独立后台守护进程
+        self._detach_daemon_view(update_ui=False)
+        for w in list(self._ctl_workers):
+            if w.isRunning():
+                w.wait(5000)
+        self._ctl_workers.clear()
         self.stop()

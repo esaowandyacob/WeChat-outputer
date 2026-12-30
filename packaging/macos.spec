@@ -42,6 +42,7 @@ if _clang:
 hiddenimports = [
     "wxwatch",
     "wxwatch.avatar",
+    "wxwatch.daemon",
     "wxwatch.dataroot",
     "wxwatch.decryptor",
     "wxwatch.emoji",
@@ -53,6 +54,7 @@ hiddenimports = [
     "wxwatch.mediacollect",
     "wxwatch.parser",
     "wxwatch.updater",
+    "wxwatch.voice",
     "wxwatch.watcher",
     "wxwatch.gui",
     "wxwatch.gui.app",

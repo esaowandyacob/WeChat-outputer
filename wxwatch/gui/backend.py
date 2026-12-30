@@ -10,32 +10,18 @@ import time
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
+from wxwatch.dataroot import runtime_data_dir
 from wxwatch.decryptor import Decryptor, mute_c_stderr
 from wxwatch.parser import Parser
 
-def _runtime_data_dir() -> Path:
-    """运行产物目录（keys.json / config.json / mirror / output）。
-
-    - 源码运行：项目根目录；
-    - Windows / Linux 冻结包：可执行文件同级目录；
-    - macOS 冻结 .app：~/Library/Application Support/WeChatExport（避免写入只读 .app）。
-    """
-    if getattr(sys, "frozen", False):
-        if sys.platform == "darwin":
-            d = Path.home() / "Library" / "Application Support" / "WeChatExport"
-            d.mkdir(parents=True, exist_ok=True)
-            return d
-        return Path(sys.executable).resolve().parent
-    return Path(__file__).resolve().parent.parent.parent
-
-
 PROJECT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) \
     else Path(__file__).resolve().parent.parent.parent
-DATA_DIR = _runtime_data_dir()
+DATA_DIR = runtime_data_dir(PROJECT)
 KEYS_FILE = DATA_DIR / "keys.json"
 CONFIG_FILE = DATA_DIR / "config.json"
 MIRROR_DIR = DATA_DIR / "mirror"
 OUTPUT_DIR = DATA_DIR / "output"
+DAEMON_DIR = DATA_DIR / "daemon"
 THUMB_CACHE = OUTPUT_DIR / ".thumbcache"
 EMOJI_CACHE = OUTPUT_DIR / ".emojicache"
 AVATAR_CACHE = OUTPUT_DIR / ".avatarcache"
@@ -58,7 +44,8 @@ def cli_invocation(args: list[str]) -> tuple[str, list[str]]:
 
 
 class Backend:
-    def __init__(self, db_storage: Path | None = None):
+    def __init__(self, db_storage: Path | None = None, *, daemon_dir: Path | None = None):
+        self.daemon_dir = Path(daemon_dir) if daemon_dir is not None else DAEMON_DIR
         if db_storage is None:
             from wxwatch.dataroot import locate_db_storage
 
@@ -523,6 +510,33 @@ class Backend:
             skip_history=skip_history,
             on_ready=on_ready,
         )
+
+    # ---------- 独立后台守护协同 ----------
+
+    def daemon_status(self) -> dict:
+        from wxwatch.daemon import get_daemon_status
+
+        return get_daemon_status(self.daemon_dir)
+
+    def start_daemon(self, *, reset_cursors: bool = False) -> dict:
+        from wxwatch.daemon import start_daemon_background
+
+        return start_daemon_background(
+            self.daemon_dir,
+            db_storage=self.db_storage,
+            reset_cursors=reset_cursors,
+        )
+
+    def stop_daemon(self) -> bool:
+        from wxwatch.daemon import stop_daemon
+
+        return stop_daemon(self.daemon_dir)
+
+    def open_daemon_store(self):
+        from wxwatch.daemon import DaemonPaths, DaemonStore
+
+        paths = DaemonPaths.from_dir(self.daemon_dir)
+        return DaemonStore(paths.db_path)
 
 
 def _norm_ts(ts) -> int | None:

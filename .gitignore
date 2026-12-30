@@ -216,6 +216,7 @@ config.json
 mirror/
 decrypted/
 output/
+daemon/
 dist-linux/
 dist-win/
 .build/

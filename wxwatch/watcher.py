@@ -62,11 +62,14 @@ class _TriggerHandler(FileSystemEventHandler):
 class MessageWatcher:
     def __init__(self, decryptor, parser, out_dir: Path, verbose: bool = True,
                  persist: bool = True, on_message=None,
-                 skip_history: bool | None = None, on_ready=None):
-        """persist=False 时只解析不落盘（GUI 实时预览用）；
+                 skip_history: bool | None = None, on_ready=None,
+                 initial_cursors: dict[str, int] | None = None,
+                 on_cursors_changed=None, on_tick=None):
+        """persist=False 时只解析不落盘（GUI 实时预览 / Daemon 自定义存储用）；
         skip_history: 启动时是否只采集当前最大游标而不吐出历史消息（默认 persist=False 时为 True，避免 GUI 灌入几十万条历史导致卡死）；
         on_message: 每条新消息的回调（在解析线程中调用）；
-        on_ready: 初始化完成回调 on_ready(table_count)。"""
+        on_ready: 初始化完成回调 on_ready(table_count)；
+        initial_cursors / on_cursors_changed / on_tick: 供独立后台 Daemon 注入外部游标持久化与心跳回调。"""
         self.dec = decryptor
         self.parser = parser
         self.out_dir = Path(out_dir)
@@ -77,8 +80,13 @@ class MessageWatcher:
         self.on_message = on_message
         self.skip_history = (not persist) if skip_history is None else bool(skip_history)
         self.on_ready = on_ready
+        self.on_cursors_changed = on_cursors_changed
+        self.on_tick = on_tick
         self._state_file = self.out_dir / "state.json"
-        self._cursors: dict[str, int] = self._load_state() if persist else {}
+        if initial_cursors is not None:
+            self._cursors = dict(initial_cursors)
+        else:
+            self._cursors = self._load_state() if persist else {}
         self._observer: Observer | None = None
         self._handler: _TriggerHandler | None = None
         self._running = False
@@ -94,6 +102,11 @@ class MessageWatcher:
         return {}
 
     def _save_state(self):
+        if self.on_cursors_changed is not None:
+            try:
+                self.on_cursors_changed(dict(self._cursors))
+            except Exception:
+                pass
         if not self.persist:
             return
         self._state_file.write_text(json.dumps(self._cursors), encoding="utf-8")
@@ -149,6 +162,8 @@ class MessageWatcher:
             snap = self.parser.snapshot_cursors(cancel=self._stop_event.is_set)
             for tbl, lid in snap.items():
                 self._cursors[tbl] = max(self._cursors.get(tbl, 0), lid)
+            if self._cursors:
+                self._save_state()
             return len(self._cursors)
 
     def parse_once(self) -> int:
@@ -167,7 +182,7 @@ class MessageWatcher:
                     count += 1
             except Exception as e:
                 print(f"[WARN] 解析出错: {e}")
-            if count and self.persist:
+            if count and (self.persist or self.on_cursors_changed is not None):
                 self._save_state()
             return count
 
@@ -218,6 +233,11 @@ class MessageWatcher:
                     pass
         try:
             while self._running and not self._stop_event.is_set():
+                if self.on_tick is not None:
+                    try:
+                        self.on_tick()
+                    except Exception:
+                        pass
                 self._stop_event.wait(0.25)
         except KeyboardInterrupt:
             pass

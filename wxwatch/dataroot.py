@@ -457,6 +457,30 @@ def locate_db_storages(home: Path | None = None) -> list[Path]:
     return found
 
 
+def runtime_data_dir(project_root: Path | None = None) -> Path:
+    """返回运行期数据目录（keys.json / config.json / mirror / output / daemon）。
+
+    - 若设置环境变量 WXWATCH_DATA_DIR，优先使用该目录；
+    - macOS 冻结 .app：~/Library/Application Support/WeChatExport；
+    - Windows / Linux 冻结包：可执行文件所在目录；
+    - 源码运行：项目根目录。
+    """
+    override = os.environ.get("WXWATCH_DATA_DIR", "").strip()
+    if override:
+        d = Path(override).expanduser().resolve()
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+    if getattr(sys, "frozen", False):
+        if sys.platform == "darwin":
+            d = Path.home() / "Library" / "Application Support" / "WeChatExport"
+            d.mkdir(parents=True, exist_ok=True)
+            return d
+        return Path(sys.executable).resolve().parent
+    if project_root is not None:
+        return Path(project_root).resolve()
+    return Path(__file__).resolve().parent.parent
+
+
 def locate_db_storage(home: Path | None = None) -> Path | None:
     """返回当前账号的 db_storage。多个账号时优先微信正打开的库，其次登录标记。"""
     storages = locate_db_storages(home)

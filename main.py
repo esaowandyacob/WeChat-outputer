@@ -8,6 +8,8 @@
   .venv/bin/python main.py schema-dump         # 导出各库表结构（调试用）
   .venv/bin/python main.py parse               # 一次性全量解析到 output/
   .venv/bin/python main.py watch               # 常驻监听文件变化，增量解析
+  .venv/bin/python main.py daemon start        # 独立后台守护挂载（无需保持主界面运行）
+  .venv/bin/python main.py daemon status|stop  # 查看状态或优雅停止后台守护
 """
 
 from __future__ import annotations
@@ -18,23 +20,16 @@ import os
 import sys
 from pathlib import Path
 
-def _runtime_data_dir() -> Path:
-    if getattr(sys, "frozen", False):
-        if sys.platform == "darwin":
-            d = Path.home() / "Library" / "Application Support" / "WeChatExport"
-            d.mkdir(parents=True, exist_ok=True)
-            return d
-        return Path(sys.executable).resolve().parent
-    return Path(__file__).resolve().parent
-
+from wxwatch.dataroot import runtime_data_dir
 
 PROJECT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) \
     else Path(__file__).resolve().parent
-DATA_DIR = _runtime_data_dir()
+DATA_DIR = runtime_data_dir(PROJECT)
 KEYS_FILE = DATA_DIR / "keys.json"
 MIRROR_DIR = DATA_DIR / "mirror"
 OUTPUT_DIR = DATA_DIR / "output"
 DECRYPTED_DIR = DATA_DIR / "decrypted"
+DAEMON_DIR = DATA_DIR / "daemon"
 
 
 def find_db_storage() -> Path:
@@ -177,6 +172,79 @@ def cmd_gui(_args):
     run()
 
 
+def cmd_daemon(args):
+    from wxwatch.daemon import (
+        DaemonError,
+        WxWatchDaemon,
+        get_daemon_status,
+        start_daemon_background,
+        stop_daemon,
+    )
+
+    daemon_dir = Path(args.daemon_dir).resolve() if getattr(args, "daemon_dir", None) else DAEMON_DIR
+    action = args.action
+
+    if action == "status":
+        st = get_daemon_status(daemon_dir)
+        if getattr(args, "json", False):
+            print(json.dumps(st, ensure_ascii=False, indent=2))
+            return
+        if st["running"]:
+            print(f"[*] 后台守护运行中: pid={st['pid']}  状态={st['state']}")
+            print(f"    账号目录: {st.get('account') or '-'}")
+            print(f"    锁定消息表: {st['locked_tables']} 张")
+            print(f"    本次捕获: {st['captured_session']} 条（累计入库 {st['captured_total']} 条）")
+            print(f"    实时数据库: {st['db_path']}")
+            print(f"    守护日志: {st['log_path']}")
+        else:
+            note = "（检测到上次异常退出残留记录）" if st.get("stale") else ""
+            print(f"[*] 后台守护未运行{note}")
+            if st.get("last_error"):
+                print(f"    最近错误: {st['last_error']}")
+        return
+
+    if action == "stop":
+        stopped = stop_daemon(daemon_dir)
+        if stopped:
+            print("[*] 后台守护已优雅停止")
+        else:
+            print("[i] 后台守护当前未在运行")
+        return
+
+    if action == "start":
+        db_storage = Path(args.db_storage).resolve() if getattr(args, "db_storage", None) else None
+        try:
+            st = start_daemon_background(
+                daemon_dir,
+                db_storage=db_storage,
+                include_history=bool(getattr(args, "include_history", False)),
+                reset_cursors=bool(getattr(args, "reset_cursors", False)),
+            )
+        except DaemonError as exc:
+            sys.exit(f"[ERR] {exc}")
+        print(f"[*] 后台守护已独立挂载: pid={st['pid']}（已锁定 {st['locked_tables']} 张会话表）")
+        print(f"    实时库: {st['db_path']}")
+        print(f"    日志:   {st['log_path']}")
+        return
+
+    if action == "run":
+        db_storage = Path(args.db_storage).resolve() if getattr(args, "db_storage", None) else find_db_storage()
+        keys = load_keys()
+        daemon = WxWatchDaemon(
+            db_storage,
+            keys,
+            daemon_dir,
+            skip_history=not bool(getattr(args, "include_history", False)),
+            reset_cursors=bool(getattr(args, "reset_cursors", False)),
+            verbose=True,
+        )
+        try:
+            daemon.run()
+        except DaemonError as exc:
+            sys.exit(f"[ERR] {exc}")
+        return
+
+
 def cmd_extract_image_key(_args):
     """提取 V2 图片密钥：全平台优先从本机 kvcomm 离线推导（免提权、无需看图），未命中再回落内存扫描。"""
     from wxwatch.imagekey import ensure_image_key_offline, extract_image_key
@@ -292,6 +360,14 @@ def cmd_status(_args):
             else "sudo .venv/bin/python main.py extract-keys"
         )
         print(f"  校验: {ok} 通过 / {bad} 失败 ⚠️  密钥可能已变化，重新提取: {hint}")
+    print("[后台守护]")
+    from wxwatch.daemon import get_daemon_status
+
+    dst = get_daemon_status(DAEMON_DIR)
+    if dst["running"]:
+        print(f"  运行中 ✅ pid={dst['pid']}，已锁定 {dst['locked_tables']} 张表，累计入库 {dst['captured_total']} 条")
+    else:
+        print("  未运行（可执行 `main.py daemon start` 独立后台挂载）")
 
 
 def main():
@@ -317,6 +393,16 @@ def main():
     for name in ("decrypt", "schema-dump", "parse", "watch", "status"):
         sub.add_parser(name)
     sub.add_parser("gui", help="启动图形界面")
+    p_daemon = sub.add_parser("daemon", help="独立后台监听守护（可脱离主界面运行）")
+    p_daemon.add_argument("action", choices=("start", "stop", "status", "run"),
+                          help="start: 后台挂载 | stop: 停止 | status: 查看状态 | run: 前台守护运行")
+    p_daemon.add_argument("--db-storage", help="微信 db_storage 目录（默认自动检测）")
+    p_daemon.add_argument("--daemon-dir", help="守护进程状态与实时库存储目录")
+    p_daemon.add_argument("--include-history", action="store_true",
+                          help="首次启动时不跳过历史消息（默认跳过历史，仅监听启动后新消息）")
+    p_daemon.add_argument("--reset-cursors", action="store_true",
+                          help="重置守护游标后重新按当前最新位置锁定")
+    p_daemon.add_argument("--json", action="store_true", help="以 JSON 输出状态（仅 status 有效）")
     sub.add_parser("extract-image-key",
                    help="提取 V2 图片密钥（优先本机 kvcomm 离线推导，无需提权与看图）")
     sub.add_parser("watch-image-key",
@@ -337,6 +423,7 @@ def main():
         "parse": cmd_parse,
         "watch": cmd_watch,
         "gui": cmd_gui,
+        "daemon": cmd_daemon,
         "status": cmd_status,
         "extract-image-key": cmd_extract_image_key,
         "watch-image-key": cmd_watch_image_key,

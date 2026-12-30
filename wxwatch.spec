@@ -31,6 +31,7 @@ if _os.environ.get('WXWATCH_BUNDLE_SILK_DECODER'):
 _hiddenimports = [
     'wxwatch',
     'wxwatch.avatar',
+    'wxwatch.daemon',
     'wxwatch.dataroot',
     'wxwatch.decryptor',
     'wxwatch.emoji',
@@ -41,6 +42,7 @@ _hiddenimports = [
     'wxwatch.mediacollect',
     'wxwatch.parser',
     'wxwatch.updater',
+    'wxwatch.voice',
     'wxwatch.watcher',
     'wxwatch.gui',
     'wxwatch.gui.app',
@@ -58,7 +60,7 @@ _hiddenimports = [
     'wxwatch.gui.style',
     'wxwatch.gui.widgets',
 ]
-for _pkg in ('sqlcipher3', 'zstandard', 'Crypto'):
+for _pkg in ('sqlcipher3', 'zstandard', 'Crypto', 'watchdog'):
     _pd, _pb, _ph = _collect_all(_pkg)
     _datas += _pd
     _binaries += _pb
