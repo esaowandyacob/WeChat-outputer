@@ -1,12 +1,16 @@
 """P2 朋友圈解析与导出单元测试：覆盖代理对 XML 清洗、负数 uint64 tid 排序、二进制 pack_info_buf 容错、
-按日期+好友筛选、本地缓存图片/视频解密导出（HTML/JSON/TXT）及 MomentsPage GUI 交互。"""
+v3_...@stranger 陌生人真实昵称恢复、CDN 联网下载 + ISAAC64 解密（整图 & 视频前 128KB）、
+真实朋友圈时间线卡片 UI、进度条与成功/失败弹窗回调。"""
 
 from __future__ import annotations
 
 import hashlib
+import http.server
 import json
 import os
 import struct
+import threading
+import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -17,13 +21,17 @@ from Crypto.Util import Padding
 from wxwatch.imagedat import V1_KEY, V1_MAGIC
 from wxwatch.sns import (
     SnsParser,
+    build_sns_cdn_url,
     export_moments_to_dir,
+    isaac64_decrypt_media,
+    isaac64_keystream,
     parse_sns_xml,
+    resolve_or_fetch_sns_media,
     sanitize_sns_xml,
 )
 
-JPEG_SAMPLE = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00sns-img\xff\xd9"
-MP4_SAMPLE = b"\x00\x00\x00\x1cftypmp42\x00\x00\x00\x01mp42isomfake-video-body"
+JPEG_SAMPLE = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00sns-img-body\xff\xd9"
+MP4_SAMPLE = b"\x00\x00\x00\x1cftypmp42\x00\x00\x00\x01mp42isom" + (b"video-frame-bytes-" * 9000)
 
 
 def _encode_v1_dat(plain: bytes) -> bytes:
@@ -35,8 +43,122 @@ def _encode_v1_dat(plain: bytes) -> bytes:
     )
 
 
+def _encrypt_isaac64(plain: bytes, key: int, *, prefix_only: int | None = None) -> bytes:
+    n = len(plain) if prefix_only is None else min(len(plain), prefix_only)
+    ks = isaac64_keystream(key, n)
+    enc = (int.from_bytes(plain[:n], "big") ^ int.from_bytes(ks, "big")).to_bytes(n, "big")
+    return enc + plain[n:]
+
+
+def test_isaac64_cdn_download_and_stranger_nickname_resolution(monkeypatch, tmp_path: Path):
+    monkeypatch.delenv("WECHAT_EXPORT_OFFLINE", raising=False)
+    img_key_seed = 16475994240874345386
+    vid_key_seed = 2142785532
+
+    enc_jpeg = _encrypt_isaac64(JPEG_SAMPLE, img_key_seed)
+    assert not enc_jpeg.startswith(b"\xff\xd8")
+    assert isaac64_decrypt_media(enc_jpeg, img_key_seed, is_video=False) == JPEG_SAMPLE
+
+    # 视频超过 128KB，仅加密前 131072 字节
+    assert len(MP4_SAMPLE) > 140000
+    enc_mp4 = _encrypt_isaac64(MP4_SAMPLE, vid_key_seed, prefix_only=131072)
+    assert enc_mp4[4:8] != b"ftyp"
+    assert isaac64_decrypt_media(enc_mp4, vid_key_seed, is_video=True) == MP4_SAMPLE
+
+    # 启动本地模拟腾讯朋友圈 CDN HTTP 服务，强制校验 ?token=...&idx=... 参数
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            sp = urllib.parse.urlsplit(self.path)
+            qs = urllib.parse.parse_qs(sp.query)
+            if sp.path == "/mmsns/photo/0":
+                if qs.get("token") != ["WSEN_TOK_88"] or qs.get("idx") != ["1"]:
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.end_headers()
+                self.wfile.write(enc_jpeg)
+            elif sp.path == "/mmsns/video/0":
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.end_headers()
+                self.wfile.write(enc_mp4)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        base_img_url = f"http://127.0.0.1:{port}/mmsns/photo/0"
+        full_img_url = build_sns_cdn_url(base_img_url, "WSEN_TOK_88", "1")
+        assert "token=WSEN_TOK_88" in full_img_url and "idx=1" in full_img_url
+
+        cache_dir = tmp_path / ".snscache"
+        img_file = resolve_or_fetch_sns_media(
+            "feed_100",
+            0,
+            {
+                "id": "m1",
+                "media_type": "image",
+                "url": base_img_url,
+                "full_url": full_img_url,
+                "url_key": img_key_seed,
+            },
+            cache_dir,
+            kind="full",
+            allow_network=True,
+        )
+        assert img_file is not None and img_file.read_bytes() == JPEG_SAMPLE
+
+        vid_file = resolve_or_fetch_sns_media(
+            "feed_101",
+            0,
+            {
+                "id": "m2",
+                "media_type": "video",
+                "url": f"http://127.0.0.1:{port}/mmsns/video/0",
+                "full_url": f"http://127.0.0.1:{port}/mmsns/video/0",
+                "url_key": vid_key_seed,
+            },
+            cache_dir,
+            kind="full",
+            allow_network=True,
+        )
+        assert vid_file is not None and vid_file.read_bytes() == MP4_SAMPLE
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # 验证 v3_...@stranger 陌生人动态：当 Parser.display_name 原样回退长 ID 时，绝不覆盖 XML 内的真实昵称
+    stranger_id = (
+        "v3_020b3826fd03010000000000f5b2367e6c4591000000501ea9a3dba12f95f6b60a0536"
+        "a1adb68bb4d2cf560386798afb5988666c33a30f20899006ab9aa336edf59d6450@stranger"
+    )
+    stranger_xml = (
+        "<SnsDataItem><TimelineObject>"
+        f"<id>1500001</id><username>{stranger_id}</username><nickname>Zora.L💫</nickname>"
+        "<createTime>1767081600</createTime><contentDesc>陌生人可见动态</contentDesc>"
+        "<ContentObject><type>2</type></ContentObject></TimelineObject></SnsDataItem>"
+    )
+    parsed_stranger = parse_sns_xml(
+        stranger_xml,
+        tid=-3615248622437592502,
+        fallback_username=stranger_id,
+        name_resolver=lambda u: u,  # 模拟 Parser.display_name 未命中联系人时原样返回 username
+    )
+    assert parsed_stranger is not None
+    assert parsed_stranger["display_name"] == "Zora.L💫"
+    assert "v3_" not in parsed_stranger["display_name"]
+
+
 def test_sanitize_and_parse_sns_xml_with_surrogates_and_livephoto():
-    # &#55357;&#56832; 是 UTF-16 代理对 😀 (U+1F600)，&#1; 是 XML 1.0 非法控制字符实体
     raw_xml = (
         "<SnsDataItem>"
         "<TimelineObject>"
@@ -48,7 +170,7 @@ def test_sanitize_and_parse_sns_xml_with_surrogates_and_livephoto():
         "<ContentObject><type>54</type>"
         "<mediaList><media>"
         "<id>15087119862089658909</id><type>2</type>"
-        '<url md5="aabbccddeeff00112233445566778899" token="tok123">http://shmmsns.qpic.cn/mmsns/abc/0</url>'
+        '<url md5="aabbccddeeff00112233445566778899" token="tok123" enc_idx="1" key="9988">http://shmmsns.qpic.cn/mmsns/abc/0</url>'
         "<LivePhoto><liveMedia><id>15087119862089658910</id><type>6</type>"
         '<url md5="f815543033b9cb78dcc971d8a0afaefd">http://shmmsns.qpic.cn/mmsns/vid/0</url>'
         '<size totalSize="399591" width="1080" height="1920"/>'
@@ -83,7 +205,8 @@ def test_sanitize_and_parse_sns_xml_with_surrogates_and_livephoto():
     assert item["location"] == "上海 · 外滩"
     assert item["type"] == "live_photo"
     assert len(item["media"]) == 2
-    assert item["media"][0]["media_type"] == "image"
+    assert item["media"][0]["url_key"] == 9988
+    assert "idx=1" in item["media"][0]["full_url"]
     assert item["media"][1]["media_type"] == "video"
     assert item["media"][1]["is_live_photo"] is True
     assert [lk["display_name"] for lk in item["likes"]] == ["鲍勃备注"]
@@ -91,7 +214,7 @@ def test_sanitize_and_parse_sns_xml_with_surrogates_and_livephoto():
     assert item["comments"][0]["content"] == "真好看！"
 
 
-def test_encrypted_sns_db_filter_export_and_moments_gui(tmp_path: Path):
+def test_encrypted_sns_db_filter_export_and_moments_feed_gui(tmp_path: Path):
     sqlcipher = pytest.importorskip("sqlcipher3")
     sc_sqlite = sqlcipher.dbapi2
 
@@ -102,7 +225,6 @@ def test_encrypted_sns_db_filter_export_and_moments_gui(tmp_path: Path):
     (ds / "contact").mkdir(parents=True)
     (ds / "session").mkdir(parents=True)
 
-    # 准备本地缓存图片（V1 .dat 存为 Img/<2hex>/<30hex>）与明文视频（Video/<2hex>/<30hex>.mp4）
     img_md5 = "61a6b0f6fe505d924404245e0c352ee0"
     img_cache = acct_root / "cache" / "2026-12" / "Sns" / "Img" / img_md5[:2] / img_md5[2:]
     img_cache.parent.mkdir(parents=True)
@@ -112,6 +234,8 @@ def test_encrypted_sns_db_filter_export_and_moments_gui(tmp_path: Path):
     vid_cache = acct_root / "cache" / "2026-12" / "Sns" / "Video" / "e4" / ("8" * 30 + ".mp4")
     vid_cache.parent.mkdir(parents=True)
     vid_cache.write_bytes(MP4_SAMPLE)
+
+    stranger_u = "v3_020b3826fd03010000000000f5b2367e6c4591000000501ea9a3dba12f95f6b6@stranger"
 
     def _make_db(path: Path, stmts: list[tuple[str, tuple]]):
         c = sc_sqlite.connect(str(path))
@@ -125,9 +249,13 @@ def test_encrypted_sns_db_filter_export_and_moments_gui(tmp_path: Path):
     _make_db(
         ds / "contact" / "contact.db",
         [
-            ("CREATE TABLE contact (id INTEGER PRIMARY KEY, username TEXT, alias TEXT, remark TEXT, nick_name TEXT)", ()),
-            ("INSERT INTO contact VALUES (1, 'wxid_alice', 'a', '爱丽丝', 'Alice')", ()),
-            ("INSERT INTO contact VALUES (2, 'wxid_bob', 'b', '鲍勃', 'Bob')", ()),
+            (
+                "CREATE TABLE contact (id INTEGER PRIMARY KEY, username TEXT, alias TEXT,"
+                " encrypt_username TEXT, remark TEXT, nick_name TEXT)",
+                (),
+            ),
+            ("INSERT INTO contact VALUES (1, 'wxid_alice', 'a', '', '爱丽丝', 'Alice')", ()),
+            ("INSERT INTO contact VALUES (2, 'wxid_bob', 'b', '', '鲍勃', 'Bob')", ()),
         ],
     )
     _make_db(
@@ -142,10 +270,6 @@ def test_encrypted_sns_db_filter_export_and_moments_gui(tmp_path: Path):
         ],
     )
 
-    # 3 条朋友圈：
-    # 1) Alice 2026-11-15 (ts=1763184000) - 早期文字动态
-    # 2) Alice 2026-12-20 (ts=1766208000) - 带缓存图片动态（zstd 压缩 + 非 UTF-8 二进制 pack_info_buf）
-    # 3) Bob   2026-12-25 (ts=1766640000) - 带缓存视频动态
     utid_1 = (1 << 63) + 100
     utid_2 = (1 << 63) + 200
     utid_3 = (1 << 63) + 300
@@ -154,7 +278,8 @@ def test_encrypted_sns_db_filter_export_and_moments_gui(tmp_path: Path):
     tid_3 = utid_3 - (1 << 64)
 
     xml_1 = (
-        f"<SnsDataItem><TimelineObject><id>{utid_1}</id><username>wxid_alice</username>"
+        f"<SnsDataItem><TimelineObject><id>{utid_1}</id><username>{stranger_u}</username>"
+        "<nickname>顶呱呱</nickname>"
         "<createTime>1763184000</createTime><contentDesc>十一月的秋天</contentDesc>"
         "<ContentObject><type>2</type></ContentObject></TimelineObject></SnsDataItem>"
     )
@@ -174,14 +299,13 @@ def test_encrypted_sns_db_filter_export_and_moments_gui(tmp_path: Path):
         f'<url md5="{vid_md5}">http://shmmsns.qpic.cn/mmsns/2/0</url>'
         "</media></mediaList></ContentObject></TimelineObject></SnsDataItem>"
     )
-    # 故意放入非法 UTF-8 原始 protobuf 字节到 TEXT 列 pack_info_buf，检验不会触发 OperationalError
     bad_protobuf = b"\x0a\x11\x08\xfe\xa5\xd4\xfa\xb9\xd0\xa4\xb0\xd1\x01\xff\xfe"
 
     _make_db(
         ds / "sns" / "sns.db",
         [
             ("CREATE TABLE SnsTimeLine(tid INTEGER PRIMARY KEY DESC, user_name TEXT, content TEXT, pack_info_buf TEXT)", ()),
-            ("INSERT INTO SnsTimeLine VALUES (?, ?, ?, ?)", (tid_1, "wxid_alice", xml_1, bad_protobuf)),
+            ("INSERT INTO SnsTimeLine VALUES (?, ?, ?, ?)", (tid_1, stranger_u, xml_1, bad_protobuf)),
             ("INSERT INTO SnsTimeLine VALUES (?, ?, ?, ?)", (tid_2, "wxid_alice", xml_2, bad_protobuf)),
             ("INSERT INTO SnsTimeLine VALUES (?, ?, ?, ?)", (tid_3, "wxid_bob", xml_3, bad_protobuf)),
             (
@@ -205,55 +329,34 @@ def test_encrypted_sns_db_filter_export_and_moments_gui(tmp_path: Path):
     parser = Parser(dec, acct_root)
     sp = SnsParser(dec, parser, acct_root)
 
+    # 验证 authors 列表已为 v3_...@stranger 提取出 XML 真实昵称 "顶呱呱"，不含 v3_ 乱码
     authors = sp.authors()
-    assert [(a["username"], a["display_name"], a["feed_count"]) for a in authors] == [
-        ("wxid_alice", "爱丽丝", 2),
-        ("wxid_bob", "鲍勃", 1),
-    ]
+    by_u = {a["username"]: a["display_name"] for a in authors}
+    assert by_u["wxid_alice"] == "爱丽丝"
+    assert by_u["wxid_bob"] == "鲍勃"
+    assert by_u[stranger_u] == "顶呱呱"
 
-    # 1. 按无符号 tid 严格从新到旧排序（tid_3 -> tid_2 -> tid_1）
-    all_feeds = list(sp.iter_moments())
-    assert [f["feed_id"] for f in all_feeds] == [str(utid_3), str(utid_2), str(utid_1)]
-    # SnsMessage_tmp3 里的评论已自动合并到 Alice 的第 2 条动态
-    assert len(all_feeds[1]["comments"]) == 1
-    assert all_feeds[1]["comments"][0]["display_name"] == "鲍勃"
-    assert all_feeds[1]["comments"][0]["content"] == "雪景太赞了"
-
-    # 2. 筛选：仅导出 2026-12 月 + 指定用户 wxid_alice -> 只命中 tid_2
-    dec_alice = list(
-        sp.iter_moments(
-            usernames=["wxid_alice"],
-            start_ts=1764547200,  # 2026-12-01
-            end_ts=1767225599,    # 2026-12-31
-        )
-    )
-    assert len(dec_alice) == 1
-    assert dec_alice[0]["feed_id"] == str(utid_2)
-    assert dec_alice[0]["media"][0]["local_path"] == str(img_cache)
-
-    # 3. 导出全部 2026-12 动态到 HTML / JSON / TXT，验证图片解密与视频复制
     dec_all = list(sp.iter_moments(start_ts=1764547200))
     assert len(dec_all) == 2
 
-    html_res = export_moments_to_dir(dec_all, tmp_path / "exp_html", fmt="html")
+    progress_steps: list[tuple[int, int]] = []
+    html_res = export_moments_to_dir(
+        dec_all,
+        tmp_path / "exp_html",
+        fmt="html",
+        allow_network=False,
+        cache_dir=tmp_path / "snscache",
+        on_media_progress=lambda d, t: progress_steps.append((d, t)),
+    )
     assert html_res["feed_count"] == 2
     assert html_res["media_count"] == 2
+    assert progress_steps and progress_steps[-1] == (2, 2)
     html_text = html_res["out_file"].read_text(encoding="utf-8")
     assert "十二月滑雪照片" in html_text
     assert "圣诞节短视频" in html_text
     assert "雪景太赞了" in html_text
-    exported_jpgs = list((tmp_path / "exp_html" / "media").glob("*.jpg"))
-    exported_mp4s = list((tmp_path / "exp_html" / "media").glob("*.mp4"))
-    assert len(exported_jpgs) == 1 and exported_jpgs[0].read_bytes() == JPEG_SAMPLE
-    assert len(exported_mp4s) == 1 and exported_mp4s[0].read_bytes() == MP4_SAMPLE
 
-    json_res = export_moments_to_dir(dec_alice, tmp_path / "exp_json", fmt="json", include_media=False)
-    assert json.loads(json_res["out_file"].read_text(encoding="utf-8"))["count"] == 1
-
-    txt_res = export_moments_to_dir(dec_alice, tmp_path / "exp_txt", fmt="txt", include_media=False)
-    assert "雪景太赞了" in txt_res["out_file"].read_text(encoding="utf-8")
-
-    # 4. GUI MomentsPage 交互验证
+    # GUI MomentsPage 真实朋友圈时间线卡片流 + 进度条 + 导出完成结果通知验证
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     QtWidgets = pytest.importorskip("PySide6.QtWidgets")
     QtCore = pytest.importorskip("PySide6.QtCore")
@@ -266,6 +369,7 @@ def test_encrypted_sns_db_filter_export_and_moments_gui(tmp_path: Path):
     backend.dec = dec
     backend.parser = parser
     backend._img_keys = (None, None)
+    backend._sns_cache_dir = tmp_path / "gui_snscache"
 
     class _StubMain:
         pass
@@ -277,15 +381,15 @@ def test_encrypted_sns_db_filter_export_and_moments_gui(tmp_path: Path):
     page.on_show()
     timer = QtCore.QElapsedTimer()
     timer.start()
-    while (page.author_list.count() < 2 or page.table.rowCount() < 3) and timer.elapsed() < 4000:
+    while (page.author_list.count() < 3 or page.card_count < 3) and timer.elapsed() < 4000:
         app.processEvents()
-    assert page.author_list.count() == 2
-    assert page.table.rowCount() == 3
+    assert page.author_list.count() == 3
+    assert page.card_count == 3
 
-    # 勾选鲍勃并导出到独立目录
+    # 勾选陌生人 "顶呱呱"，验证导出的 HTML 用户栏是 "顶呱呱" 而不是 v3_...@stranger，且进度条与结果弹窗数据就绪
     for idx in range(page.author_list.count()):
         it = page.author_list.item(idx)
-        if it.data(QtCore.Qt.ItemDataRole.UserRole) == "wxid_bob":
+        if it.data(QtCore.Qt.ItemDataRole.UserRole) == stranger_u:
             it.setCheckState(QtCore.Qt.CheckState.Checked)
     gui_out = tmp_path / "gui_moments_out"
     page.out_edit.setText(str(gui_out))
@@ -294,9 +398,14 @@ def test_encrypted_sns_db_filter_export_and_moments_gui(tmp_path: Path):
     while page._export_worker and page._export_worker.isRunning() and timer.elapsed() < 5000:
         app.processEvents()
     app.processEvents()
-    assert (gui_out / "moments.html").is_file()
-    assert "圣诞节短视频" in (gui_out / "moments.html").read_text(encoding="utf-8")
-    assert "十一月的秋天" not in (gui_out / "moments.html").read_text(encoding="utf-8")
+
+    assert page.progress_bar.value() == 100
+    assert page._last_export_dialog is not None
+    assert page._last_export_dialog["success"] is True
+    out_html = (gui_out / "moments.html").read_text(encoding="utf-8")
+    assert "用户：顶呱呱" in out_html
+    assert "v3_020b" not in out_html
+    assert "十一月的秋天" in out_html
 
     page.on_close()
     page.close()

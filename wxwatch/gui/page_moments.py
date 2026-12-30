@@ -1,36 +1,393 @@
-"""朋友圈浏览与导出页：支持按起止日期 + 指定一位或多位好友筛选、流式预览与 HTML/JSON/TXT 导出。"""
+"""朋友圈浏览与导出页：真实微信朋友圈时间线卡片流 + 按日期与好友筛选 + 并发联网图片/视频解密 + 进度条与结果弹窗。"""
 
 from __future__ import annotations
 
+import concurrent.futures
+import html
+import os
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QDate, Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QPixmap
+from PySide6.QtCore import QDate, QRectF, Qt, QThread, QUrl, Signal
+from PySide6.QtGui import (
+    QColor,
+    QDesktopServices,
+    QPainter,
+    QPainterPath,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDateEdit,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
+    QProgressBar,
     QPushButton,
-    QTableWidgetItem,
+    QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from wxwatch.gui import logbus
 from wxwatch.gui.backend import OUTPUT_DIR
-from wxwatch.gui.widgets import make_button, make_step_badge, make_table
+from wxwatch.gui.widgets import Avatar, make_button, make_step_badge
 
 _ROLE_USERNAME = Qt.ItemDataRole.UserRole
 _ROLE_DISPLAY = Qt.ItemDataRole.UserRole + 1
+_PAGE_STEP = 40
+
+
+def _rounded_cover_pixmap(
+    path: str,
+    width: int,
+    height: int,
+    *,
+    crop_square: bool = True,
+    radius: int = 5,
+    overlay_badge: str | None = None,
+) -> QPixmap | None:
+    """加载图片并裁剪/缩放为圆角缩略图（支持在右下角绘制 `▶ 视频` / `LIVE` 角标）。"""
+    pm = QPixmap(str(path))
+    if pm.isNull():
+        return None
+    if crop_square:
+        side = min(pm.width(), pm.height())
+        pm = pm.copy((pm.width() - side) // 2, (pm.height() - side) // 2, side, side)
+        scaled = pm.scaled(
+            width,
+            height,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+    else:
+        scaled = pm.scaled(
+            width,
+            height,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+
+    w, h = max(1, scaled.width()), max(1, scaled.height())
+    out = QPixmap(w, h)
+    out.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(out)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    clip = QPainterPath()
+    clip.addRoundedRect(QRectF(0, 0, w, h), radius, radius)
+    painter.setClipPath(clip)
+    painter.drawPixmap(0, 0, scaled)
+
+    if overlay_badge:
+        font = painter.font()
+        font.setPixelSize(11)
+        font.setBold(True)
+        painter.setFont(font)
+        fm = painter.fontMetrics()
+        bw = fm.horizontalAdvance(overlay_badge) + 12
+        bh = 20
+        bx = max(4, w - bw - 6)
+        by = max(4, h - bh - 6)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 168))
+        painter.drawRoundedRect(QRectF(bx, by, bw, bh), 9, 9)
+        painter.setPen(QColor("#FFFFFF"))
+        painter.drawText(QRectF(bx, by, bw, bh), Qt.AlignmentFlag.AlignCenter, overlay_badge)
+
+    painter.end()
+    return out
+
+
+class _ClickableMediaTile(QLabel):
+    """朋友圈卡片中的单个图片/视频缩略图格子。"""
+
+    clicked = Signal()
+
+    def __init__(
+        self,
+        width: int,
+        height: int,
+        *,
+        crop_square: bool = True,
+        badge: str | None = None,
+        placeholder: str = "加载中…",
+    ):
+        super().__init__(placeholder)
+        self._tile_w = width
+        self._tile_h = height
+        self._crop_square = crop_square
+        self._badge = badge
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        if crop_square:
+            self.setFixedSize(width, height)
+        else:
+            self.setMinimumSize(110, 90)
+            self.setMaximumSize(width, height)
+        self.setStyleSheet(
+            "background:#F1F5F9; color:#94A3B8; border:1px solid #E2E8F0;"
+            "border-radius:6px; font-size:11px;"
+        )
+
+    def set_image_file(self, path: str | None) -> bool:
+        if not path or not Path(path).is_file():
+            self.setText("图片未缓存")
+            return False
+        pm = _rounded_cover_pixmap(
+            path,
+            self._tile_w,
+            self._tile_h,
+            crop_square=self._crop_square,
+            radius=6,
+            overlay_badge=self._badge,
+        )
+        if pm is None:
+            self.setText("无法预览")
+            return False
+        self.setText("")
+        self.setPixmap(pm)
+        self.setFixedSize(pm.size())
+        self.setStyleSheet("background:transparent; border:none;")
+        return True
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
+
+
+class MomentCardWidget(QFrame):
+    """单条真实微信朋友圈动态卡片：头像 + 微信蓝昵称 + 正文 + 九宫格/视频 + 分享条 + 时间地点 + 点赞评论盒。"""
+
+    def __init__(self, feed: dict, on_open_media, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.feed = feed
+        self._on_open_media = on_open_media
+        self.media_tiles: dict[int, _ClickableMediaTile] = {}
+
+        self.setStyleSheet(
+            "MomentCardWidget { background:#FFFFFF; border:none; border-bottom:1px solid #EEF1F5; }"
+        )
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(18, 16, 18, 16)
+        outer.setSpacing(13)
+
+        display_name = str(feed.get("display_name") or feed.get("username") or "?")
+        username = str(feed.get("username") or display_name)
+        avatar = Avatar(
+            display_name,
+            size=42,
+            image_path=feed.get("_avatar_path"),
+            color_seed=username,
+        )
+        outer.addWidget(avatar, 0, Qt.AlignmentFlag.AlignTop)
+
+        body_col = QVBoxLayout()
+        body_col.setContentsMargins(0, 0, 0, 0)
+        body_col.setSpacing(7)
+
+        # 1. 昵称 + 特殊类型标签
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(0, 0, 0, 0)
+        hdr.setSpacing(8)
+        name_lab = QLabel(display_name)
+        name_lab.setStyleSheet("color:#576B95; font-size:15px; font-weight:700; background:transparent;")
+        name_lab.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        hdr.addWidget(name_lab)
+
+        t_label = str(feed.get("type_label") or "")
+        if t_label and t_label not in ("图文", "纯文字"):
+            tag_lab = QLabel(t_label)
+            tag_lab.setStyleSheet(
+                "color:#64748B; background:#F1F5F9; border-radius:4px;"
+                "padding:1px 6px; font-size:11px; font-weight:600;"
+            )
+            hdr.addWidget(tag_lab)
+        hdr.addStretch(1)
+        body_col.addLayout(hdr)
+
+        # 2. 朋友圈正文
+        content_txt = str(feed.get("content") or "").strip()
+        if content_txt:
+            text_lab = QLabel(content_txt)
+            text_lab.setWordWrap(True)
+            text_lab.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            text_lab.setStyleSheet(
+                "color:#191919; font-size:14px; line-height:1.55; background:transparent;"
+            )
+            body_col.addWidget(text_lab)
+
+        # 3. 媒体区（单图自适应 / 4 图 2x2 田字格 / 九宫格 / 短视频 / 实况 LIVE）
+        raw_media: list[dict] = list(feed.get("media") or [])
+        # 合并实况照片的附属视频标记到对应图片格上，避免一张实况图在网格里拆成两个格子
+        live_video_by_idx: dict[int, tuple[int, dict]] = {}
+        display_entries: list[tuple[int, dict]] = []
+        for idx, med in enumerate(raw_media):
+            if med.get("is_live_photo") and display_entries:
+                prev_idx, _ = display_entries[-1]
+                live_video_by_idx[prev_idx] = (idx, med)
+                continue
+            display_entries.append((idx, med))
+
+        if display_entries:
+            grid_wrap = QWidget()
+            grid_wrap.setStyleSheet("background:transparent;")
+            grid = QGridLayout(grid_wrap)
+            grid.setContentsMargins(0, 2, 0, 2)
+            grid.setHorizontalSpacing(5)
+            grid.setVerticalSpacing(5)
+
+            n_items = len(display_entries)
+            cols = 1 if n_items == 1 else (2 if n_items == 4 else 3)
+
+            for pos_i, (orig_idx, med) in enumerate(display_entries[:9]):
+                is_vid = med.get("media_type") == "video"
+                has_live = orig_idx in live_video_by_idx
+                badge = "▶ 视频" if is_vid else ("LIVE" if has_live else None)
+                if n_items == 1:
+                    tile = _ClickableMediaTile(
+                        230,
+                        230,
+                        crop_square=False,
+                        badge=badge,
+                        placeholder="▶ 点击加载视频" if is_vid else "加载图片…",
+                    )
+                else:
+                    tile = _ClickableMediaTile(
+                        104,
+                        104,
+                        crop_square=True,
+                        badge=badge,
+                        placeholder="▶ 视频" if is_vid else "加载中…",
+                    )
+                if med.get("_preview_path"):
+                    tile.set_image_file(med.get("_preview_path"))
+                # 点击打开：若是实况或视频，支持打开原图或视频
+                target_idx, target_med = (
+                    live_video_by_idx[orig_idx] if (has_live and is_vid) else (orig_idx, med)
+                )
+                tile.setToolTip("点击查看高清原图 / 播放视频")
+                tile.clicked.connect(
+                    lambda f_id=str(feed.get("feed_id") or "0"), i=target_idx, m=target_med: self._on_open_media(
+                        f_id, i, m
+                    )
+                )
+                self.media_tiles[orig_idx] = tile
+                grid.addWidget(tile, pos_i // cols, pos_i % cols, Qt.AlignmentFlag.AlignLeft)
+
+            grid.setColumnStretch(cols, 1)
+            body_col.addWidget(grid_wrap)
+
+        # 4. 链接 / 音乐 / 视频号分享条
+        share_title = str(feed.get("title") or "").strip()
+        share_url = str(feed.get("link_url") or "").strip()
+        if share_title or share_url:
+            share_bar = QFrame()
+            share_bar.setStyleSheet(
+                "QFrame { background:#F7F7F7; border:1px solid #ECEEF2; border-radius:6px; }"
+            )
+            sl = QVBoxLayout(share_bar)
+            sl.setContentsMargins(11, 8, 11, 8)
+            sl.setSpacing(3)
+            st_lab = QLabel(f"🔗  {share_title or share_url}")
+            st_lab.setWordWrap(True)
+            st_lab.setStyleSheet("color:#1E293B; font-size:13px; font-weight:600; border:none; background:transparent;")
+            sl.addWidget(st_lab)
+            if feed.get("desc"):
+                sd_lab = QLabel(str(feed["desc"]))
+                sd_lab.setWordWrap(True)
+                sd_lab.setStyleSheet("color:#64748B; font-size:12px; border:none; background:transparent;")
+                sl.addWidget(sd_lab)
+            if share_url.startswith(("http://", "https://")):
+                share_bar.setCursor(Qt.CursorShape.PointingHandCursor)
+                share_bar.setToolTip(share_url)
+                share_bar.mousePressEvent = lambda _e, u=share_url: QDesktopServices.openUrl(QUrl(u))
+            body_col.addWidget(share_bar)
+
+        # 5. 地理位置 + 发布时间底栏
+        meta_row = QHBoxLayout()
+        meta_row.setContentsMargins(0, 2, 0, 0)
+        meta_row.setSpacing(10)
+        if feed.get("location"):
+            loc_lab = QLabel(f"📍 {feed['location']}")
+            loc_lab.setStyleSheet("color:#576B95; font-size:12px; background:transparent;")
+            meta_row.addWidget(loc_lab)
+        time_lab = QLabel(str(feed.get("time") or ""))
+        time_lab.setStyleSheet("color:#94A3B8; font-size:12px; background:transparent;")
+        meta_row.addWidget(time_lab)
+        if feed.get("source_app"):
+            app_lab = QLabel(str(feed["source_app"]))
+            app_lab.setStyleSheet("color:#94A3B8; font-size:12px; background:transparent;")
+            meta_row.addWidget(app_lab)
+        meta_row.addStretch(1)
+        body_col.addLayout(meta_row)
+
+        # 6. 微信灰底点赞 & 评论互动区
+        likes = feed.get("likes") or []
+        comments = feed.get("comments") or []
+        if likes or comments:
+            social_box = QFrame()
+            social_box.setStyleSheet(
+                "QFrame { background:#F7F7F7; border-radius:6px; border:none; }"
+            )
+            sbl = QVBoxLayout(social_box)
+            sbl.setContentsMargins(11, 7, 11, 7)
+            sbl.setSpacing(4)
+
+            if likes:
+                like_names = "，".join(
+                    str(lk.get("display_name") or lk.get("username") or "")
+                    for lk in likes
+                    if (lk.get("display_name") or lk.get("username"))
+                )
+                like_lab = QLabel(f"❤️  {like_names}")
+                like_lab.setWordWrap(True)
+                like_lab.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                like_lab.setStyleSheet(
+                    "color:#576B95; font-size:12.5px; font-weight:600; background:transparent;"
+                )
+                sbl.addWidget(like_lab)
+
+            if likes and comments:
+                sep_line = QFrame()
+                sep_line.setFixedHeight(1)
+                sep_line.setStyleSheet("background:#E6E8EC;")
+                sbl.addWidget(sep_line)
+
+            for cm in comments:
+                who = html.escape(str(cm.get("display_name") or cm.get("username") or "?"))
+                reply_to = str(cm.get("reply_to_name") or "").strip()
+                body = html.escape(str(cm.get("content") or ""))
+                if reply_to:
+                    rich = (
+                        f"<span style='color:#576B95;font-weight:600;'>{who}</span>"
+                        f" 回复 <span style='color:#576B95;font-weight:600;'>{html.escape(reply_to)}</span>"
+                        f"：{body}"
+                    )
+                else:
+                    rich = f"<span style='color:#576B95;font-weight:600;'>{who}</span>：{body}"
+                cm_lab = QLabel(rich)
+                cm_lab.setTextFormat(Qt.TextFormat.RichText)
+                cm_lab.setWordWrap(True)
+                cm_lab.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                cm_lab.setStyleSheet("color:#191919; font-size:12.5px; background:transparent;")
+                sbl.addWidget(cm_lab)
+
+            body_col.addWidget(social_box)
+
+        outer.addLayout(body_col, 1)
+
+
+# ---------- 后台工作线程 ----------
 
 
 class _AuthorsWorker(QThread):
@@ -49,27 +406,34 @@ class _AuthorsWorker(QThread):
             self.failed.emit(str(exc))
 
 
-class _MomentsPreviewWorker(QThread):
-    loaded = Signal(list)
-    progressed = Signal(int, int)
-    failed = Signal(str)
+class _MomentsFeedWorker(QThread):
+    """两阶段流式加载：先秒级交付动态卡片列表，再并发联网下载/解密未缓存的九宫格缩略图逐张上屏。"""
+
+    feeds_ready = Signal(int, list)              # generation, items
+    thumb_ready = Signal(int, str, int, str)     # generation, feed_id, media_idx, path
+    progressed = Signal(int, int, int)           # generation, scanned, matched
+    failed = Signal(int, str)                    # generation, err
 
     def __init__(
         self,
         backend,
+        generation: int,
         usernames: list[str] | None,
         start_ts: int | None,
         end_ts: int | None,
         keyword: str,
-        limit: int = 200,
+        limit: int,
+        allow_network: bool = True,
     ):
         super().__init__()
         self.backend = backend
+        self.generation = generation
         self.usernames = usernames
         self.start_ts = start_ts
         self.end_ts = end_ts
         self.keyword = keyword
         self.limit = limit
+        self.allow_network = allow_network
         self._cancel = False
 
     def cancel(self):
@@ -77,6 +441,7 @@ class _MomentsPreviewWorker(QThread):
 
     def run(self):
         try:
+            # 阶段 1：仅查本地库与已有缓存，不等待网络，确保界面瞬间渲染出朋友圈卡片
             items = list(
                 self.backend.iter_moments(
                     usernames=self.usernames,
@@ -85,20 +450,83 @@ class _MomentsPreviewWorker(QThread):
                     keyword=self.keyword,
                     limit=self.limit,
                     prepare_preview=True,
+                    allow_network=False,
                     cancel=lambda: self._cancel,
-                    progress=lambda sc, yd: self.progressed.emit(sc, yd),
+                    progress=lambda sc, yd: self.progressed.emit(self.generation, sc, yd),
                 )
             )
-            if not self._cancel:
-                self.loaded.emit(items)
+            if self._cancel:
+                return
+            self.feeds_ready.emit(self.generation, items)
+
+            if not self.allow_network or os.environ.get("WECHAT_EXPORT_OFFLINE", "").strip() == "1":
+                return
+
+            # 阶段 2：收集缺失本地预览的媒体格子，并发联网拉取 + ISAAC64 解密并实时逐格补图
+            missing: list[tuple[str, int, dict]] = []
+            for it in items:
+                fid = str(it.get("feed_id") or "0")
+                for idx, med in enumerate(it.get("media") or []):
+                    if med.get("is_live_photo") or med.get("_preview_path"):
+                        continue
+                    missing.append((fid, idx, med))
+
+            if not missing or self._cancel:
+                return
+
+            def _fetch_thumb(job: tuple[str, int, dict]) -> tuple[str, int, str | None]:
+                fid, idx, med = job
+                if self._cancel:
+                    return fid, idx, None
+                path = self.backend.fetch_sns_media(fid, idx, med, kind="thumb", allow_network=True)
+                return fid, idx, path
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                futures = [pool.submit(_fetch_thumb, jb) for jb in missing]
+                for fut in concurrent.futures.as_completed(futures):
+                    if self._cancel:
+                        break
+                    try:
+                        fid, idx, path = fut.result()
+                    except Exception:
+                        continue
+                    if path and not self._cancel:
+                        self.thumb_ready.emit(self.generation, fid, idx, path)
         except Exception as exc:
             if not self._cancel:
-                self.failed.emit(str(exc))
+                self.failed.emit(self.generation, str(exc))
+
+
+class _MediaOpenWorker(QThread):
+    ready = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, backend, feed_id: str, idx: int, med: dict):
+        super().__init__()
+        self.backend = backend
+        self.feed_id = feed_id
+        self.idx = idx
+        self.med = med
+
+    def run(self):
+        try:
+            path = self.backend.fetch_sns_media(
+                self.feed_id, self.idx, self.med, kind="full", allow_network=True
+            )
+            if not path and self.med.get("_preview_path"):
+                path = str(self.med["_preview_path"])
+            if path and Path(path).is_file():
+                self.ready.emit(path)
+            else:
+                self.failed.emit("该媒体在微信服务器已过期或当前网络不可达")
+        except Exception as exc:
+            self.failed.emit(str(exc))
 
 
 class _MomentsExportWorker(QThread):
     done = Signal(dict)
-    progressed = Signal(int, int)
+    scan_progressed = Signal(int, int)
+    media_progressed = Signal(int, int)
     failed = Signal(str)
 
     def __init__(
@@ -142,14 +570,19 @@ class _MomentsExportWorker(QThread):
                 time_label=self.time_label,
                 user_label=self.user_label,
                 include_media=self.include_media,
+                allow_network=True,
                 cancel=lambda: self._cancel,
-                progress=lambda sc, yd: self.progressed.emit(sc, yd),
+                progress=lambda sc, yd: self.scan_progressed.emit(sc, yd),
+                on_media_progress=lambda d, t: self.media_progressed.emit(d, t),
             )
             if not self._cancel:
                 self.done.emit(res)
         except Exception as exc:
             if not self._cancel:
                 self.failed.emit(str(exc))
+
+
+# ---------- 朋友圈主页面 ----------
 
 
 class MomentsPage(QWidget):
@@ -159,16 +592,21 @@ class MomentsPage(QWidget):
         self._authors: list[dict] = []
         self._selected_users: set[str] = set()
         self._workers: set[QThread] = set()
-        self._preview_worker: _MomentsPreviewWorker | None = None
+        self._preview_worker: _MomentsFeedWorker | None = None
         self._export_worker: _MomentsExportWorker | None = None
+        self._generation = 0
+        self._display_limit = _PAGE_STEP
+        self._rendered_feeds: list[dict] = []
+        self._cards_by_feed: dict[str, MomentCardWidget] = {}
+        self._last_export_dialog: dict | None = None
 
         root = QHBoxLayout(self)
-        root.setContentsMargins(24, 18, 24, 18)
+        root.setContentsMargins(20, 16, 20, 16)
         root.setSpacing(14)
 
         # ---------- 左侧：好友多选卡片 ----------
         left_card = QFrame(objectName="card")
-        left_card.setFixedWidth(286)
+        left_card.setFixedWidth(258)
         ll = QVBoxLayout(left_card)
         ll.setContentsMargins(14, 14, 14, 14)
         ll.setSpacing(8)
@@ -191,7 +629,7 @@ class MomentsPage(QWidget):
         act_row.setSpacing(6)
         self.btn_sel_visible = make_button("全选当前", "chip")
         self.btn_sel_visible.clicked.connect(self._select_all_visible)
-        self.btn_clear_sel = make_button("清空选择", "chip")
+        self.btn_clear_sel = make_button("清空", "chip")
         self.btn_clear_sel.clicked.connect(self._clear_user_selection)
         self.sel_summary = QLabel("全部好友")
         self.sel_summary.setProperty("muted", True)
@@ -206,7 +644,7 @@ class MomentsPage(QWidget):
         ll.addWidget(self.author_list, 1)
         root.addWidget(left_card)
 
-        # ---------- 右侧：日期筛选 + 导出控制 + 预览表 ----------
+        # ---------- 右侧：舒展多行筛选导出面板 + 真实朋友圈信息流 ----------
         right = QVBoxLayout()
         right.setContentsMargins(0, 0, 0, 0)
         right.setSpacing(12)
@@ -227,14 +665,15 @@ class MomentsPage(QWidget):
         rhdr.addWidget(self.count_pill)
         tl.addLayout(rhdr)
 
-        # 日期行
+        # 第 1 行：日期选择（固定充裕宽度，绝不遮挡）+ 快捷胶囊
         date_row = QHBoxLayout()
         date_row.setSpacing(8)
         self.start_check = QCheckBox("开始日期")
         self.start_date = QDateEdit(QDate.currentDate().addMonths(-1))
         self.start_date.setDisplayFormat("yyyy-MM-dd")
         self.start_date.setCalendarPopup(True)
-        self.start_date.setMinimumWidth(126)
+        self.start_date.setFixedWidth(136)
+        self.start_date.setMinimumHeight(32)
         self.start_date.setEnabled(False)
         self.start_check.toggled.connect(self.start_date.setEnabled)
 
@@ -244,7 +683,8 @@ class MomentsPage(QWidget):
         self.end_date = QDateEdit(QDate.currentDate())
         self.end_date.setDisplayFormat("yyyy-MM-dd")
         self.end_date.setCalendarPopup(True)
-        self.end_date.setMinimumWidth(126)
+        self.end_date.setFixedWidth(136)
+        self.end_date.setMinimumHeight(32)
         self.end_date.setEnabled(False)
         self.end_check.toggled.connect(self.end_date.setEnabled)
 
@@ -253,69 +693,127 @@ class MomentsPage(QWidget):
         date_row.addWidget(sep)
         date_row.addWidget(self.end_check)
         date_row.addWidget(self.end_date)
-        date_row.addSpacing(6)
-        for label, days in (("近30天", 30), ("近半年", 180), ("近1年", 365), ("全部时间", 0)):
+        date_row.addSpacing(8)
+        for label, days in (("近30天", 30), ("近半年", 180), ("近1年", 365), ("全部", 0)):
             chip = make_button(label, "chip")
             chip.clicked.connect(lambda _c=False, d=days: self._apply_quick_range(d))
             date_row.addWidget(chip)
         date_row.addStretch(1)
         tl.addLayout(date_row)
 
-        # 关键词 + 预览按钮
+        # 第 2 行：关键词搜索 + 刷新时间线
         kw_row = QHBoxLayout()
         kw_row.setSpacing(8)
-        self.kw_edit = QLineEdit(placeholderText="可选关键词（匹配朋友圈正文、分享标题、地点或评论）…")
+        self.kw_edit = QLineEdit(placeholderText="搜索朋友圈正文、分享标题、地点或评论内容…")
         self.kw_edit.setClearButtonEnabled(True)
-        self.kw_edit.returnPressed.connect(self.refresh_preview)
-        self.btn_preview = make_button("预览筛选结果", "secondary")
-        self.btn_preview.clicked.connect(self.refresh_preview)
+        self.kw_edit.returnPressed.connect(self._reset_and_refresh)
+        self.btn_preview = make_button("刷新时间线", "secondary")
+        self.btn_preview.clicked.connect(self._reset_and_refresh)
         kw_row.addWidget(self.kw_edit, 1)
         kw_row.addWidget(self.btn_preview)
         tl.addLayout(kw_row)
 
-        # 导出行
-        exp_row = QHBoxLayout()
-        exp_row.setSpacing(8)
-        lbl_fmt = QLabel("格式")
-        lbl_fmt.setProperty("muted", True)
-        self.fmt_combo = QComboBox()
-        self.fmt_combo.addItem("HTML 时间线画册（推荐）", "html")
-        self.fmt_combo.addItem("JSON 结构化数据", "json")
-        self.fmt_combo.addItem("TXT 纯文本", "txt")
-        self.media_check = QCheckBox("导出本地缓存图片/视频")
-        self.media_check.setChecked(True)
-
+        # 第 3 行：导出目录独立专行（完整展示长路径，不再被压缩截断）
+        dir_row = QHBoxLayout()
+        dir_row.setSpacing(8)
+        lbl_dir = QLabel("导出目录")
+        lbl_dir.setProperty("muted", True)
         default_out = OUTPUT_DIR / "moments_export"
         self.out_edit = QLineEdit(str(default_out))
+        self.out_edit.setMinimumWidth(280)
+        self.out_edit.setToolTip(str(default_out))
+        self.out_edit.textChanged.connect(self.out_edit.setToolTip)
         self.btn_browse = make_button("选择目录", "secondary")
         self.btn_browse.clicked.connect(self._choose_out_dir)
         self.btn_open_out = make_button("打开目录", "secondary")
         self.btn_open_out.clicked.connect(self._open_out_dir)
+        dir_row.addWidget(lbl_dir)
+        dir_row.addWidget(self.out_edit, 1)
+        dir_row.addWidget(self.btn_browse)
+        dir_row.addWidget(self.btn_open_out)
+        tl.addLayout(dir_row)
+
+        # 第 4 行：导出格式 + 联网媒体选项 + 停止/导出主按钮
+        exp_row = QHBoxLayout()
+        exp_row.setSpacing(10)
+        lbl_fmt = QLabel("导出格式")
+        lbl_fmt.setProperty("muted", True)
+        self.fmt_combo = QComboBox()
+        self.fmt_combo.setMinimumWidth(196)
+        self.fmt_combo.addItem("HTML 朋友圈画册（推荐）", "html")
+        self.fmt_combo.addItem("JSON 结构化数据", "json")
+        self.fmt_combo.addItem("TXT 纯文本", "txt")
+        self.media_check = QCheckBox("包含图片与视频（自动联网获取并解密）")
+        self.media_check.setChecked(True)
+
+        self.btn_cancel_export = make_button("停止", "danger")
+        self.btn_cancel_export.setVisible(False)
+        self.btn_cancel_export.clicked.connect(self._cancel_export)
         self.btn_export = QPushButton("导出朋友圈")
         self.btn_export.clicked.connect(self.start_export)
 
         exp_row.addWidget(lbl_fmt)
         exp_row.addWidget(self.fmt_combo)
         exp_row.addWidget(self.media_check)
-        exp_row.addWidget(self.out_edit, 1)
-        exp_row.addWidget(self.btn_browse)
-        exp_row.addWidget(self.btn_open_out)
+        exp_row.addStretch(1)
+        exp_row.addWidget(self.btn_cancel_export)
         exp_row.addWidget(self.btn_export)
         tl.addLayout(exp_row)
 
-        self.status = QLabel("从左侧勾选指定好友（不勾则导出全部好友），可选起止日期后点击「预览筛选结果」或「导出朋友圈」。")
+        # 第 5 行：导出进度条 + 状态文本
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setFixedHeight(16)
+        self.progress_bar.setTextVisible(True)
+        self.progress_bar.setVisible(False)
+        tl.addWidget(self.progress_bar)
+
+        self.status = QLabel("左侧勾选指定好友（不勾则显示全部好友），点击图片可直接查看高清大图或播放视频。")
         self.status.setProperty("muted", True)
         self.status.setWordWrap(True)
         tl.addWidget(self.status)
         right.addWidget(top_card)
 
-        self.table = make_table(["发布时间", "发布人", "类型", "朋友圈内容 / 媒体 / 点赞评论"])
-        self.table.setColumnWidth(0, 148)
-        self.table.setColumnWidth(1, 130)
-        self.table.setColumnWidth(2, 82)
-        self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
-        right.addWidget(self.table, 1)
+        # ---------- 真实朋友圈滚动信息流容器 ----------
+        feed_frame = QFrame(objectName="card")
+        ffl = QVBoxLayout(feed_frame)
+        ffl.setContentsMargins(0, 0, 0, 0)
+        ffl.setSpacing(0)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setStyleSheet("QScrollArea { background:#FFFFFF; border-radius:12px; }")
+
+        self.feed_container = QWidget()
+        self.feed_container.setStyleSheet("background:#FFFFFF;")
+        self.feed_layout = QVBoxLayout(self.feed_container)
+        self.feed_layout.setContentsMargins(0, 4, 0, 16)
+        self.feed_layout.setSpacing(0)
+
+        self.empty_label = QLabel("暂无匹配的朋友圈动态")
+        self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_label.setStyleSheet("color:#94A3B8; font-size:14px; padding:48px 16px;")
+        self.feed_layout.addWidget(self.empty_label)
+
+        self.btn_more = make_button("加载更多朋友圈动态…", "secondary")
+        self.btn_more.setVisible(False)
+        self.btn_more.clicked.connect(self._load_more)
+        more_wrap = QHBoxLayout()
+        more_wrap.setContentsMargins(16, 12, 16, 4)
+        more_wrap.addStretch(1)
+        more_wrap.addWidget(self.btn_more)
+        more_wrap.addStretch(1)
+        self.feed_layout.addLayout(more_wrap)
+        self.feed_layout.addStretch(1)
+
+        self.scroll.setWidget(self.feed_container)
+        ffl.addWidget(self.scroll, 1)
+        right.addWidget(feed_frame, 1)
         root.addLayout(right, 1)
+
+    @property
+    def card_count(self) -> int:
+        return len(self._rendered_feeds)
 
     def _retain_worker(self, worker: QThread):
         self._workers.add(worker)
@@ -334,12 +832,12 @@ class MomentsPage(QWidget):
     def on_show(self):
         if not self._authors:
             self._load_authors(refresh=False)
-            self.refresh_preview()
+            self._reset_and_refresh()
 
     def on_backend_changed(self):
         self._authors = []
         self._load_authors(refresh=True)
-        self.refresh_preview()
+        self._reset_and_refresh()
 
     def _load_authors(self, *, refresh: bool):
         b = self.main.backend
@@ -370,7 +868,7 @@ class MomentsPage(QWidget):
                 item = QListWidgetItem(f"{dname}  ({cnt})")
                 item.setData(_ROLE_USERNAME, uname)
                 item.setData(_ROLE_DISPLAY, dname)
-                item.setToolTip(f"{dname}\n{uname}\n本地缓存动态：{cnt} 条")
+                item.setToolTip(f"{dname}\n动态条数：{cnt} 条")
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                 item.setCheckState(
                     Qt.CheckState.Checked if uname in self._selected_users else Qt.CheckState.Unchecked
@@ -390,6 +888,7 @@ class MomentsPage(QWidget):
         else:
             self._selected_users.discard(uname)
         self._update_sel_summary()
+        self._reset_and_refresh()
 
     def _select_all_visible(self):
         self.author_list.blockSignals(True)
@@ -401,6 +900,7 @@ class MomentsPage(QWidget):
                 self._selected_users.add(u)
         self.author_list.blockSignals(False)
         self._update_sel_summary()
+        self._reset_and_refresh()
 
     def _clear_user_selection(self):
         self._selected_users.clear()
@@ -409,6 +909,7 @@ class MomentsPage(QWidget):
             self.author_list.item(i).setCheckState(Qt.CheckState.Unchecked)
         self.author_list.blockSignals(False)
         self._update_sel_summary()
+        self._reset_and_refresh()
 
     def _update_sel_summary(self):
         n = len(self._selected_users)
@@ -426,9 +927,11 @@ class MomentsPage(QWidget):
             self.end_date.setDate(today)
             self.start_check.setChecked(True)
             self.end_check.setChecked(True)
-        self.refresh_preview()
+        self._reset_and_refresh()
 
     def _collect_filter_params(self) -> tuple[list[str] | None, int | None, int | None, str, str, str]:
+        from wxwatch.sns import format_fallback_username
+
         start_ts: int | None = None
         end_ts: int | None = None
         s_str = "最早"
@@ -447,8 +950,8 @@ class MomentsPage(QWidget):
 
         usernames = sorted(self._selected_users) if self._selected_users else None
         if usernames:
-            name_map = {a["username"]: a.get("display_name") or a["username"] for a in self._authors}
-            names = [name_map.get(u, u) for u in usernames]
+            name_map = {a["username"]: a.get("display_name") or format_fallback_username(a["username"]) for a in self._authors}
+            names = [name_map.get(u) or format_fallback_username(u) for u in usernames]
             user_label = "、".join(names[:4]) + (f" 等 {len(names)} 人" if len(names) > 4 else "")
         else:
             user_label = "全部好友"
@@ -456,7 +959,15 @@ class MomentsPage(QWidget):
         kw = self.kw_edit.text().strip()
         return usernames, start_ts, end_ts, kw, time_label, user_label
 
-    # ---------- 预览与导出 ----------
+    # ---------- 时间线流式渲染与图片异步上屏 ----------
+
+    def _reset_and_refresh(self):
+        self._display_limit = _PAGE_STEP
+        self.refresh_preview()
+
+    def _load_more(self):
+        self._display_limit += _PAGE_STEP
+        self.refresh_preview()
 
     def refresh_preview(self):
         b = self.main.backend
@@ -475,85 +986,105 @@ class MomentsPage(QWidget):
             self.status.setText("开始日期不能晚于结束日期")
             return
 
+        self._generation += 1
+        gen = self._generation
         self.btn_preview.setEnabled(False)
-        self.status.setText(f"正在加载朋友圈预览（{time_label} · {user_label}）…")
-        w = _MomentsPreviewWorker(b, usernames, start_ts, end_ts, kw, limit=200)
+        self.status.setText(f"正在加载朋友圈（{time_label} · {user_label}）…")
+
+        w = _MomentsFeedWorker(
+            b,
+            gen,
+            usernames,
+            start_ts,
+            end_ts,
+            kw,
+            limit=self._display_limit,
+            allow_network=True,
+        )
         self._preview_worker = w
         self._retain_worker(w)
-        w.progressed.connect(lambda sc, yd: self.status.setText(f"流式扫描中：已扫 {sc} 条，匹配 {yd} 条…"))
-        w.loaded.connect(self._render_preview)
+        w.progressed.connect(self._on_feed_scan_progress)
+        w.feeds_ready.connect(self._on_feeds_ready)
+        w.thumb_ready.connect(self._on_thumb_ready)
         w.failed.connect(self._on_preview_failed)
         w.start()
 
-    def _on_preview_failed(self, err: str):
-        self.btn_preview.setEnabled(True)
-        self.status.setText(f"预览失败：{err}")
+    def _on_feed_scan_progress(self, gen: int, sc: int, yd: int):
+        if gen == self._generation:
+            self.status.setText(f"正在读取朋友圈：已扫描 {sc} 条，匹配 {yd} 条…")
 
-    def _render_preview(self, items: list[dict]):
+    def _on_preview_failed(self, gen: int, err: str):
+        if gen != self._generation:
+            return
         self.btn_preview.setEnabled(True)
-        suffix = "（预览前 200 条，导出时包含全部匹配项）" if len(items) >= 200 else ""
-        self.count_pill.setText(f"预览 {len(items)} 条")
-        self.status.setText(f"预览就绪：显示 {len(items)} 条朋友圈{suffix}")
+        self.status.setText(f"加载失败：{err}")
 
-        self.table.setUpdatesEnabled(False)
+    def _clear_feed_cards(self):
+        for card in self._cards_by_feed.values():
+            card.hide()
+            self.feed_layout.removeWidget(card)
+            card.setParent(None)
+            card.deleteLater()
+        self._cards_by_feed.clear()
+        self._rendered_feeds.clear()
+
+    def _on_feeds_ready(self, gen: int, items: list[dict]):
+        if gen != self._generation:
+            return
+        self.btn_preview.setEnabled(True)
+        self.feed_container.setUpdatesEnabled(False)
         try:
-            self.table.setRowCount(0)
-            for it in items:
-                self._append_feed_row(it)
+            self._clear_feed_cards()
+            self._rendered_feeds = items
+            self.empty_label.setVisible(len(items) == 0)
+            insert_pos = 0
+            for idx, feed in enumerate(items):
+                fid = str(feed.get("feed_id") or f"idx_{idx}")
+                card = MomentCardWidget(feed, self._open_media_item, self.feed_container)
+                self._cards_by_feed[fid] = card
+                self.feed_layout.insertWidget(insert_pos, card)
+                insert_pos += 1
+            self.btn_more.setVisible(len(items) >= self._display_limit)
         finally:
-            self.table.setUpdatesEnabled(True)
+            self.feed_container.setUpdatesEnabled(True)
 
-    def _append_feed_row(self, it: dict):
-        r = self.table.rowCount()
-        self.table.insertRow(r)
-        self.table.setItem(r, 0, QTableWidgetItem(it.get("time") or ""))
-        self.table.setItem(r, 1, QTableWidgetItem(it.get("display_name") or it.get("username") or ""))
-        self.table.setItem(r, 2, QTableWidgetItem(it.get("type_label") or "动态"))
+        self.count_pill.setText(f"已展示 {len(items)} 条")
+        more_hint = "（滑到底部可加载更多，导出时将包含全部匹配动态）" if len(items) >= self._display_limit else ""
+        self.status.setText(f"时间线已就绪：展示 {len(items)} 条朋友圈{more_hint}")
 
-        summary_lines: list[str] = []
-        if it.get("content"):
-            summary_lines.append(" ".join(str(it["content"]).split())[:140])
-        if it.get("title"):
-            summary_lines.append(f"🔗 {it['title']}")
-        media = it.get("media") or []
-        if media:
-            cached_n = sum(1 for m in media if m.get("local_path"))
-            summary_lines.append(f"[共 {len(media)} 项媒体，本地已缓存 {cached_n} 项]")
-        social_bits: list[str] = []
-        if it.get("location"):
-            social_bits.append(f"📍{it['location']}")
-        if it.get("likes"):
-            social_bits.append(f"❤️ {len(it['likes'])}赞")
-        if it.get("comments"):
-            social_bits.append(f"💬 {len(it['comments'])}评")
-        if social_bits:
-            summary_lines.append("  ".join(social_bits))
-        summary_txt = "\n".join(summary_lines) or "(无文字)"
+    def _on_thumb_ready(self, gen: int, feed_id: str, media_idx: int, path: str):
+        if gen != self._generation:
+            return
+        card = self._cards_by_feed.get(feed_id)
+        if card is None:
+            return
+        tile = card.media_tiles.get(media_idx)
+        if tile is not None:
+            tile.set_image_file(path)
 
-        first_prev = next((m.get("_preview_path") for m in media if m.get("_preview_path")), None)
-        if first_prev and Path(str(first_prev)).is_file():
-            pm = QPixmap(str(first_prev))
-            if not pm.isNull():
-                pm = pm.scaledToHeight(56, Qt.TransformationMode.SmoothTransformation)
-                w = QWidget()
-                h = QHBoxLayout(w)
-                h.setContentsMargins(6, 4, 6, 4)
-                h.setSpacing(10)
-                img_lab = QLabel()
-                img_lab.setPixmap(pm)
-                img_lab.setFixedSize(pm.size())
-                txt_lab = QLabel(summary_txt)
-                txt_lab.setWordWrap(True)
-                h.addWidget(img_lab)
-                h.addWidget(txt_lab, 1)
-                self.table.setCellWidget(r, 3, w)
-                self.table.setRowHeight(r, 66)
-                return
+    def _open_media_item(self, feed_id: str, media_idx: int, med: dict):
+        b = self.main.backend
+        if not b:
+            return
+        self.status.setText("正在获取高清朋友圈媒体…")
+        w = _MediaOpenWorker(b, feed_id, media_idx, med)
+        self._retain_worker(w)
+        w.ready.connect(self._on_media_ready_to_open)
+        w.failed.connect(lambda err: self.status.setText(f"打开媒体失败：{err}"))
+        w.start()
 
-        self.table.setItem(r, 3, QTableWidgetItem(summary_txt.replace("\n", "  |  ")))
+    def _on_media_ready_to_open(self, path: str):
+        self.status.setText(f"已打开媒体：{path}")
+        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
+    # ---------- 导出与进度条 + 成功/失败弹窗 ----------
 
     def _choose_out_dir(self):
-        d = QFileDialog.getExistingDirectory(self, "选择朋友圈导出目录", self.out_edit.text().strip() or str(OUTPUT_DIR))
+        d = QFileDialog.getExistingDirectory(
+            self,
+            "选择朋友圈导出目录",
+            self.out_edit.text().strip() or str(OUTPUT_DIR),
+        )
         if d:
             self.out_edit.setText(d)
 
@@ -562,21 +1093,31 @@ class MomentsPage(QWidget):
         p.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
 
+    def _cancel_export(self):
+        if self._export_worker and self._export_worker.isRunning():
+            self._export_worker.cancel()
+            self.status.setText("正在取消导出…")
+
     def start_export(self):
         b = self.main.backend
         if not b:
+            self._notify_export_result(success=False, error="后端未就绪，请先在主页提取密钥。")
             return
         if self._export_worker and self._export_worker.isRunning():
             return
         usernames, start_ts, end_ts, kw, time_label, user_label = self._collect_filter_params()
         if start_ts is not None and end_ts is not None and start_ts > end_ts:
-            QMessageBox.warning(self, "日期范围无效", "开始日期不能晚于结束日期。")
+            self._notify_export_result(success=False, error="开始日期不能晚于结束日期。")
             return
         out_dir = Path(self.out_edit.text().strip() or str(OUTPUT_DIR / "moments_export"))
         fmt = str(self.fmt_combo.currentData() or "html")
 
         self.btn_export.setEnabled(False)
         self.btn_export.setText("导出中…")
+        self.btn_cancel_export.setVisible(True)
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setFormat("正在扫描朋友圈动态…")
         self.status.setText(f"正在导出朋友圈（{time_label} · {user_label}）到 {out_dir} …")
         logbus.log(f"开始导出朋友圈：时间={time_label}，用户={user_label}，格式={fmt}")
 
@@ -594,26 +1135,80 @@ class MomentsPage(QWidget):
         )
         self._export_worker = w
         self._retain_worker(w)
-        w.progressed.connect(lambda sc, yd: self.status.setText(f"正在导出：已扫描 {sc} 条，收集 {yd} 条…"))
+        w.scan_progressed.connect(self._on_export_scan_progress)
+        w.media_progressed.connect(self._on_export_media_progress)
         w.done.connect(self._on_export_done)
         w.failed.connect(self._on_export_failed)
         w.start()
 
-    def _on_export_done(self, res: dict):
+    def _on_export_scan_progress(self, sc: int, yd: int):
+        self.progress_bar.setRange(0, 0)
+        self.status.setText(f"正在扫描朋友圈数据库：已扫描 {sc} 条，命中 {yd} 条…")
+
+    def _on_export_media_progress(self, done: int, total: int):
+        if total > 0:
+            self.progress_bar.setRange(0, total)
+            self.progress_bar.setValue(done)
+            pct = int(done * 100 / total)
+            self.progress_bar.setFormat(f"下载并解密媒体 {done}/{total} ({pct}%)")
+            self.status.setText(f"正在获取并解密朋友圈图片/视频：{done} / {total} ({pct}%)…")
+
+    def _reset_export_controls(self):
         self.btn_export.setEnabled(True)
         self.btn_export.setText("导出朋友圈")
+        self.btn_cancel_export.setVisible(False)
+
+    def _notify_export_result(self, *, success: bool, res: dict | None = None, error: str = ""):
+        self._last_export_dialog = {"success": success, "result": res, "error": error}
+        # 无头自动化测试环境下避免模态阻塞事件循环
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return
+        if success and res is not None:
+            out_file = Path(res["out_file"])
+            cnt = res.get("feed_count", 0)
+            mcnt = res.get("media_count", 0)
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Information)
+            box.setWindowTitle("朋友圈导出成功")
+            box.setText(
+                f"成功导出 {cnt:,} 条朋友圈动态（含图片/视频媒体 {mcnt:,} 个）。\n\n"
+                f"导出文件：\n{out_file}"
+            )
+            btn_open_file = box.addButton("打开导出文件", QMessageBox.ButtonRole.AcceptRole)
+            btn_open_folder = box.addButton("打开所在目录", QMessageBox.ButtonRole.ActionRole)
+            box.addButton("完成", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == btn_open_file and out_file.exists():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(out_file)))
+            elif clicked == btn_open_folder:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(out_file.parent)))
+        else:
+            QMessageBox.critical(
+                self,
+                "朋友圈导出失败",
+                f"导出朋友圈时遇到问题：\n{error}",
+            )
+
+    def _on_export_done(self, res: dict):
+        self._reset_export_controls()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(100)
+        self.progress_bar.setFormat("导出完成 (100%)")
         out_file = res.get("out_file")
         cnt = res.get("feed_count", 0)
         mcnt = res.get("media_count", 0)
-        msg = f"朋友圈导出完成：共 {cnt} 条动态（本地媒体 {mcnt} 个） → {out_file}"
+        msg = f"朋友圈导出完成：共 {cnt} 条动态（导出图片/视频 {mcnt} 个） → {out_file}"
         self.status.setText(msg)
         logbus.log(msg)
+        self._notify_export_result(success=True, res=res)
 
     def _on_export_failed(self, err: str):
-        self.btn_export.setEnabled(True)
-        self.btn_export.setText("导出朋友圈")
+        self._reset_export_controls()
+        self.progress_bar.setVisible(False)
         self.status.setText(f"导出失败：{err}")
         logbus.log(f"朋友圈导出失败：{err}")
+        self._notify_export_result(success=False, error=err)
 
     def on_close(self):
         if self._preview_worker and self._preview_worker.isRunning():
@@ -624,5 +1219,7 @@ class MomentsPage(QWidget):
             self._export_worker.wait(10000)
         for w in list(self._workers):
             if w.isRunning():
+                if hasattr(w, "cancel"):
+                    w.cancel()
                 w.wait(10000)
         self._workers.clear()

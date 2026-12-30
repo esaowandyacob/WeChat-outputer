@@ -25,6 +25,7 @@ DAEMON_DIR = DATA_DIR / "daemon"
 THUMB_CACHE = OUTPUT_DIR / ".thumbcache"
 EMOJI_CACHE = OUTPUT_DIR / ".emojicache"
 AVATAR_CACHE = OUTPUT_DIR / ".avatarcache"
+SNS_CACHE = OUTPUT_DIR / ".snscache"
 
 
 def cli_invocation(args: list[str]) -> tuple[str, list[str]]:
@@ -647,6 +648,33 @@ class Backend:
             self._sns_authors = self.sns_parser().authors()
         return self._sns_authors
 
+    def sns_cache_dir(self) -> Path:
+        return getattr(self, "_sns_cache_dir", None) or SNS_CACHE
+
+    def fetch_sns_media(
+        self,
+        feed_id: str,
+        idx: int,
+        med: dict,
+        *,
+        kind: str = "full",
+        allow_network: bool = True,
+    ) -> str | None:
+        from wxwatch.sns import resolve_or_fetch_sns_media
+
+        img_key, xor_key = self.image_keys()
+        p = resolve_or_fetch_sns_media(
+            str(feed_id or "0"),
+            int(idx),
+            med,
+            self.sns_cache_dir(),
+            kind=kind,
+            allow_network=allow_network,
+            image_key=img_key,
+            xor_key=xor_key,
+        )
+        return str(p) if p and p.is_file() else None
+
     def iter_moments(
         self,
         *,
@@ -656,6 +684,7 @@ class Backend:
         keyword: str | None = None,
         limit: int | None = None,
         prepare_preview: bool = False,
+        allow_network: bool = True,
         cancel=None,
         progress=None,
     ):
@@ -671,15 +700,23 @@ class Backend:
             progress=progress,
         ):
             if prepare_preview:
-                for med in item.get("media") or []:
-                    lp = med.get("local_path")
-                    if lp and med.get("media_type") == "image":
-                        try:
-                            prev = self.media_preview(lp)
-                            if prev:
-                                med["_preview_path"] = prev
-                        except Exception:
-                            pass
+                uname = item.get("username")
+                if uname and hasattr(self, "avatar_path"):
+                    try:
+                        av = self.avatar_path(uname, allow_network=False)
+                        if av:
+                            item["_avatar_path"] = av
+                    except Exception:
+                        pass
+                fid = str(item.get("feed_id") or "0")
+                for idx, med in enumerate(item.get("media") or []):
+                    if cancel and cancel():
+                        break
+                    if med.get("is_live_photo"):
+                        continue
+                    prev = self.fetch_sns_media(fid, idx, med, kind="thumb", allow_network=allow_network)
+                    if prev:
+                        med["_preview_path"] = prev
             yield item
 
     def export_moments(
@@ -694,8 +731,10 @@ class Backend:
         time_label: str = "全部时间",
         user_label: str = "全部好友",
         include_media: bool = True,
+        allow_network: bool = True,
         cancel=None,
         progress=None,
+        on_media_progress=None,
     ) -> dict:
         from wxwatch.sns import export_moments_to_dir
 
@@ -717,9 +756,12 @@ class Backend:
             time_label=time_label,
             user_label=user_label,
             include_media=include_media,
+            allow_network=allow_network,
+            cache_dir=self.sns_cache_dir(),
             image_key=img_key,
             xor_key=xor_key,
             cancel=cancel or (lambda: False),
+            on_media_progress=on_media_progress,
         )
 
 

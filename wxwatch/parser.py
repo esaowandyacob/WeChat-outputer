@@ -263,7 +263,7 @@ class Parser:
                             username = rec.get("username")
                             if not username:
                                 continue
-                            out[username] = {
+                            entry = {
                                 "username": username,
                                 "nickname": rec.get("nick_name"),
                                 "remark": rec.get("remark"),
@@ -272,6 +272,10 @@ class Parser:
                                 "big_head_url": rec.get("big_head_url") or "",
                                 "is_group": str(username).endswith("@chatroom"),
                             }
+                            out[username] = entry
+                            enc_user = (rec.get("encrypt_username") or "").strip()
+                            if enc_user:
+                                out.setdefault(enc_user, entry)
                     # 补充读取 stranger（非好友群成员/临时会话）与 openim_contact（企业微信联系人）
                     for extra_tbl, nick_col in (
                         ("stranger", "nick_name"),
@@ -289,7 +293,7 @@ class Parser:
                                 username = rec.get("username")
                                 if not username or username in out:
                                     continue
-                                out[username] = {
+                                entry = {
                                     "username": username,
                                     "nickname": (
                                         rec.get(nick_col)
@@ -302,6 +306,10 @@ class Parser:
                                     "big_head_url": rec.get("big_head_url") or "",
                                     "is_group": str(username).endswith("@chatroom"),
                                 }
+                                out[username] = entry
+                                enc_user = (rec.get("encrypt_username") or "").strip()
+                                if enc_user:
+                                    out.setdefault(enc_user, entry)
                         except Exception:
                             pass
                     # 读取群成员关系与群内昵称（用于未命名群聊、群聊拼图头像与空白昵称兜底）

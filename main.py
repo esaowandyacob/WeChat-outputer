@@ -413,8 +413,11 @@ def cmd_export_moments(args):
         time_label=time_label,
         user_label=user_label,
         include_media=not args.no_media,
+        allow_network=not getattr(args, "offline", False),
+        cache_dir=OUTPUT_DIR / ".snscache",
         image_key=img_key,
         xor_key=xor_key,
+        on_media_progress=lambda d, t: print(f"    媒体处理进度: {d}/{t}", end="\r" if d < t else "\n"),
     )
     print(
         f"[*] 导出完成：共 {res['feed_count']} 条朋友圈（本地媒体 {res['media_count']} 个） -> {res['out_file']}"
@@ -543,7 +546,8 @@ def main():
     p_sns.add_argument("--user", action="append", help="指定好友 wxid 或备注/昵称（可多次传入或逗号分隔）")
     p_sns.add_argument("--keyword", help="按正文/标题/评论关键词过滤")
     p_sns.add_argument("--limit", type=int, help="最多导出条数（默认不限）")
-    p_sns.add_argument("--no-media", action="store_true", help="不导出本地缓存图片与视频")
+    p_sns.add_argument("--no-media", action="store_true", help="不导出图片与视频媒体")
+    p_sns.add_argument("--offline", action="store_true", help="仅使用本机已有缓存，不联网下载 CDN 图片/视频")
     # macOS Finder 双击 .app 会传入 -psn_* 参数，过滤掉避免 argparse 报错
     argv = [a for a in sys.argv[1:] if not a.startswith("-psn_")]
     if getattr(sys, "frozen", False) and not argv:
