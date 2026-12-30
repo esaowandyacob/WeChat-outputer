@@ -192,7 +192,13 @@ class RevokedPage(QWidget):
 
     def _retain_worker(self, worker: QThread):
         self._workers.add(worker)
-        worker.finished.connect(lambda w=worker: (self._workers.discard(w), w.deleteLater()))
+
+        def _on_finished(w=worker):
+            self._workers.discard(w)
+            if self._query_worker is w:
+                self._query_worker = None
+
+        worker.finished.connect(_on_finished)
 
     def on_show(self):
         if self.chat_combo.count() == 0:

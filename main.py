@@ -331,6 +331,96 @@ def cmd_collect_media(args):
     print("[*] 完成")
 
 
+def _parse_date_bound(s: str | None, *, end_of_day: bool = False) -> int | None:
+    if not s:
+        return None
+    from datetime import datetime
+
+    dt = datetime.strptime(s.strip(), "%Y-%m-%d")
+    if end_of_day:
+        dt = dt.replace(hour=23, minute=59, second=59)
+    return int(dt.timestamp())
+
+
+def cmd_export_moments(args):
+    from wxwatch.decryptor import Decryptor
+    from wxwatch.imagedat import load_image_keys
+    from wxwatch.imagekey import CONFIG_FILE, ensure_image_key_offline
+    from wxwatch.parser import Parser
+    from wxwatch.sns import SnsParser, export_moments_to_dir
+
+    ds = find_db_storage()
+    dec = Decryptor(ds, load_keys(), MIRROR_DIR)
+    parser = Parser(dec, ds.parent)
+    sp = SnsParser(dec, parser, ds.parent)
+    if not sp.available():
+        sys.exit("[ERR] 当前账号未找到已提取密钥的 sns/sns.db，请先确认已在微信浏览过朋友圈并执行 extract-keys")
+
+    try:
+        start_ts = _parse_date_bound(args.start, end_of_day=False)
+        end_ts = _parse_date_bound(args.end, end_of_day=True)
+    except ValueError:
+        sys.exit("[ERR] 日期格式应为 YYYY-MM-DD，例如 2026-12-01")
+
+    raw_users: list[str] = []
+    for u in args.user or []:
+        raw_users.extend(part.strip() for part in u.split(",") if part.strip())
+
+    resolved_users: list[str] = []
+    user_labels: list[str] = []
+    if raw_users:
+        authors = sp.authors()
+        by_u = {a["username"]: a for a in authors}
+        for query in raw_users:
+            if query in by_u:
+                resolved_users.append(query)
+                user_labels.append(by_u[query]["display_name"])
+                continue
+            q_low = query.casefold()
+            hits = [
+                a for a in authors
+                if q_low in str(a["display_name"]).casefold() or q_low in str(a["username"]).casefold()
+            ]
+            if not hits:
+                resolved_users.append(query)
+                user_labels.append(query)
+            else:
+                for h in hits:
+                    if h["username"] not in resolved_users:
+                        resolved_users.append(h["username"])
+                        user_labels.append(h["display_name"])
+
+    time_label = f"{args.start or '最早'} ~ {args.end or '最新'}" if (args.start or args.end) else "全部时间"
+    user_label = "、".join(user_labels[:6]) + (f" 等 {len(user_labels)} 人" if len(user_labels) > 6 else "") if user_labels else "全部好友"
+    print(f"[*] 正在流式读取朋友圈（时间: {time_label}，用户: {user_label}）…")
+    feeds = list(
+        sp.iter_moments(
+            usernames=resolved_users or None,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            keyword=args.keyword,
+            limit=args.limit,
+        )
+    )
+    img_key, xor_key = load_image_keys(CONFIG_FILE)
+    if not img_key and not args.no_media:
+        if ensure_image_key_offline(ds.parent):
+            img_key, xor_key = load_image_keys(CONFIG_FILE)
+    res = export_moments_to_dir(
+        feeds,
+        args.out,
+        fmt=args.format,
+        time_label=time_label,
+        user_label=user_label,
+        include_media=not args.no_media,
+        image_key=img_key,
+        xor_key=xor_key,
+    )
+    print(
+        f"[*] 导出完成：共 {res['feed_count']} 条朋友圈（本地媒体 {res['media_count']} 个） -> {res['out_file']}"
+    )
+
+
 def cmd_status(_args):
     """检查运行环境：微信进程 / 数据目录 / 密钥有效性（不读进程内存）。"""
     import contextlib
@@ -444,6 +534,16 @@ def main():
                            help="收集历史图片/视频/文件，按会话分目录")
     p_col.add_argument("--out", required=True, type=Path, help="输出目录")
     p_col.add_argument("--copy", action="store_true", help="复制而非硬链接（默认）")
+    p_sns = sub.add_parser("export-moments",
+                           help="导出微信朋友圈（支持可选起止日期与指定好友）")
+    p_sns.add_argument("--out", required=True, type=Path, help="导出目标目录")
+    p_sns.add_argument("--format", choices=("html", "json", "txt"), default="html", help="导出格式（默认 html）")
+    p_sns.add_argument("--start", help="起始日期 YYYY-MM-DD（含当日）")
+    p_sns.add_argument("--end", help="结束日期 YYYY-MM-DD（含当日）")
+    p_sns.add_argument("--user", action="append", help="指定好友 wxid 或备注/昵称（可多次传入或逗号分隔）")
+    p_sns.add_argument("--keyword", help="按正文/标题/评论关键词过滤")
+    p_sns.add_argument("--limit", type=int, help="最多导出条数（默认不限）")
+    p_sns.add_argument("--no-media", action="store_true", help="不导出本地缓存图片与视频")
     # macOS Finder 双击 .app 会传入 -psn_* 参数，过滤掉避免 argparse 报错
     argv = [a for a in sys.argv[1:] if not a.startswith("-psn_")]
     if getattr(sys, "frozen", False) and not argv:
@@ -461,6 +561,7 @@ def main():
         "extract-image-key": cmd_extract_image_key,
         "watch-image-key": cmd_watch_image_key,
         "collect-media": cmd_collect_media,
+        "export-moments": cmd_export_moments,
     }[args.cmd](args)
 
 

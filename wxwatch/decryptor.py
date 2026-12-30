@@ -26,33 +26,57 @@ except ImportError:
     import sqlite3 as sqlite  # type: ignore[no-redef]
 
 
+_STDERR_MUTE_LOCK = threading.Lock()
+_STDERR_MUTE_DEPTH = 0
+_STDERR_SAVED_FD: int | None = None
+_STDERR_TARGET_FD: int | None = None
+
+
 @contextlib.contextmanager
 def mute_c_stderr():
-    """屏蔽 C 层（sqlcipher/sqlite）直接写到 fd 2 的 ERROR CORE 日志。
-    这些瞬时错误（撕裂镜像的 HMAC 校验失败等）上层会重试/容错，
-    Python 自己的异常不受影响（traceback 走 sys.stderr 对象时除外）。"""
+    """线程安全地屏蔽 C 层（sqlcipher/sqlite）直接写到 fd 2 的 ERROR CORE 日志。
+
+    多线程并发进入时通过引用计数共享同一个保存的原始 fd，避免交叉 dup2 破坏进程 stderr。"""
+    global _STDERR_MUTE_DEPTH, _STDERR_SAVED_FD, _STDERR_TARGET_FD
+    entered = False
+    with _STDERR_MUTE_LOCK:
+        if _STDERR_MUTE_DEPTH == 0:
+            try:
+                fd = sys.stderr.fileno()
+                if fd >= 0:
+                    sys.stderr.flush()
+                    saved = os.dup(fd)
+                    devnull = os.open(os.devnull, os.O_WRONLY)
+                    try:
+                        os.dup2(devnull, fd)
+                    finally:
+                        os.close(devnull)
+                    _STDERR_SAVED_FD = saved
+                    _STDERR_TARGET_FD = fd
+                    _STDERR_MUTE_DEPTH = 1
+                    entered = True
+            except (AttributeError, ValueError, OSError):
+                pass
+        else:
+            _STDERR_MUTE_DEPTH += 1
+            entered = True
     try:
-        fd = sys.stderr.fileno()
-    except (AttributeError, ValueError, OSError):
-        yield
-        return
-    if fd < 0:
-        yield
-        return
-    try:
-        sys.stderr.flush()
-        saved = os.dup(fd)
-    except (AttributeError, ValueError, OSError):
-        yield
-        return
-    try:
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(devnull, fd)
-        os.close(devnull)
         yield
     finally:
-        os.dup2(saved, fd)
-        os.close(saved)
+        if entered:
+            with _STDERR_MUTE_LOCK:
+                _STDERR_MUTE_DEPTH -= 1
+                if _STDERR_MUTE_DEPTH <= 0:
+                    _STDERR_MUTE_DEPTH = 0
+                    saved = _STDERR_SAVED_FD
+                    target = _STDERR_TARGET_FD
+                    _STDERR_SAVED_FD = None
+                    _STDERR_TARGET_FD = None
+                    if saved is not None and target is not None:
+                        with contextlib.suppress(OSError):
+                            os.dup2(saved, target)
+                        with contextlib.suppress(OSError):
+                            os.close(saved)
 
 
 def _atomic_copy(src: Path, dst: Path, *, allow_existing_on_lock: bool = False):

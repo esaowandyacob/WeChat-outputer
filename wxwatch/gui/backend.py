@@ -633,6 +633,95 @@ class Backend:
                         pass
         return items
 
+    # ---------- 朋友圈解析与导出（P2） ----------
+
+    def sns_parser(self):
+        if getattr(self, "_sns_parser", None) is None:
+            from wxwatch.sns import SnsParser
+
+            self._sns_parser = SnsParser(self.dec, self.parser, self.db_storage.parent)
+        return self._sns_parser
+
+    def sns_authors(self, refresh: bool = False) -> list[dict]:
+        if refresh or getattr(self, "_sns_authors", None) is None:
+            self._sns_authors = self.sns_parser().authors()
+        return self._sns_authors
+
+    def iter_moments(
+        self,
+        *,
+        usernames: list[str] | set[str] | None = None,
+        start_ts: int | None = None,
+        end_ts: int | None = None,
+        keyword: str | None = None,
+        limit: int | None = None,
+        prepare_preview: bool = False,
+        cancel=None,
+        progress=None,
+    ):
+        sp = self.sns_parser()
+        for item in sp.iter_moments(
+            usernames=usernames,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            keyword=keyword,
+            limit=limit,
+            resolve_local_media=True,
+            cancel=cancel,
+            progress=progress,
+        ):
+            if prepare_preview:
+                for med in item.get("media") or []:
+                    lp = med.get("local_path")
+                    if lp and med.get("media_type") == "image":
+                        try:
+                            prev = self.media_preview(lp)
+                            if prev:
+                                med["_preview_path"] = prev
+                        except Exception:
+                            pass
+            yield item
+
+    def export_moments(
+        self,
+        *,
+        out_dir: Path,
+        fmt: str = "html",
+        usernames: list[str] | set[str] | None = None,
+        start_ts: int | None = None,
+        end_ts: int | None = None,
+        keyword: str | None = None,
+        time_label: str = "全部时间",
+        user_label: str = "全部好友",
+        include_media: bool = True,
+        cancel=None,
+        progress=None,
+    ) -> dict:
+        from wxwatch.sns import export_moments_to_dir
+
+        feeds = list(
+            self.iter_moments(
+                usernames=usernames,
+                start_ts=start_ts,
+                end_ts=end_ts,
+                keyword=keyword,
+                cancel=cancel,
+                progress=progress,
+            )
+        )
+        img_key, xor_key = self.image_keys()
+        return export_moments_to_dir(
+            feeds,
+            out_dir,
+            fmt=fmt,
+            time_label=time_label,
+            user_label=user_label,
+            include_media=include_media,
+            image_key=img_key,
+            xor_key=xor_key,
+            cancel=cancel or (lambda: False),
+        )
+
 
 def _norm_ts(ts) -> int | None:
     if ts is None:
