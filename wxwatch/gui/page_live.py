@@ -108,6 +108,7 @@ class LivePage(QWidget):
         self._daemon_store = None
         self._daemon_attached = False
         self._daemon_seq = 0
+        self._daemon_revoke_seq = 0
         self._daemon_poll_ticks = 0
         self._pending: deque[dict] = deque(maxlen=MAX_ROWS)
         self._flush_timer = QTimer(self)
@@ -178,7 +179,7 @@ class LivePage(QWidget):
         lay.addWidget(card)
 
         self.table = make_table(["时间", "会话", "发言人", "类型", "内容"])
-        self.table.setColumnWidth(3, 76)
+        self.table.setColumnWidth(3, 106)
         self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
         lay.addWidget(self.table, 1)
         self._count = 0
@@ -260,6 +261,7 @@ class LivePage(QWidget):
             self._daemon_store = b.open_daemon_store()
         # 首次挂载时回填后台最近捕获的消息，之后仅按 _daemon_seq 增量拉取
         if self._daemon_seq == 0:
+            self._daemon_revoke_seq = self._daemon_store.latest_revoke_seq()
             recent = self._daemon_store.fetch_recent(limit=100)
             for seq, msg in recent:
                 self._daemon_seq = max(self._daemon_seq, seq)
@@ -281,9 +283,10 @@ class LivePage(QWidget):
     def _apply_daemon_status_label(self, st: dict):
         pid = st.get("pid") or "?"
         tables = st.get("locked_tables") or 0
+        revoked = st.get("revoked_total") or 0
         self.dot.setStyleSheet("color:#07C160; font-size:15px;")
         self.status.setText(
-            f"后台守护运行中（PID {pid} · 已锁定 {tables} 表 · 关闭窗口继续运行）"
+            f"后台守护运行中（PID {pid} · 锁定 {tables} 表 · 已拦截撤回 {revoked} 条 · 关闭窗口继续运行）"
         )
 
     def sync_daemon_state(self):
@@ -312,11 +315,19 @@ class LivePage(QWidget):
                 return
         try:
             rows = self._daemon_store.fetch_since(self._daemon_seq, limit=100)
+            rev_rows = self._daemon_store.fetch_revoked_since(self._daemon_revoke_seq, limit=50)
         except Exception:
             return
+        newly_seen_revoked_seqs: set[int] = set()
         for seq, msg in rows:
             self._daemon_seq = max(self._daemon_seq, seq)
+            if msg.get("_revoked"):
+                newly_seen_revoked_seqs.add(seq)
             self._enqueue(msg)
+        for rseq, rmsg in rev_rows:
+            self._daemon_revoke_seq = max(self._daemon_revoke_seq, rseq)
+            if rmsg.get("_seq") not in newly_seen_revoked_seqs:
+                self._enqueue(rmsg)
         self._daemon_poll_ticks += 1
         if self._daemon_poll_ticks % 5 == 0:
             try:
@@ -482,7 +493,15 @@ class LivePage(QWidget):
         badge_cell = QWidget()
         h = QHBoxLayout(badge_cell)
         h.setContentsMargins(6, 2, 6, 2)
+        h.setSpacing(4)
         h.addWidget(TypeBadge(m.get("type") or ""))
+        if m.get("_revoked"):
+            rev_lab = QLabel("撤回")
+            rev_lab.setStyleSheet(
+                "color:#DC2626; background:#FEE2E2; border-radius:5px;"
+                "padding:2px 5px; font-size:10px; font-weight:700;"
+            )
+            h.addWidget(rev_lab)
         h.addStretch(1)
         cell(3, badge_cell)
         cell(4, self._content_cell(m))
@@ -498,6 +517,7 @@ class LivePage(QWidget):
 
     def _content_cell(self, m: dict):
         """图片/表情消息尽量显示缩略图 + 文字预览；仅使用后台已解析路径，绝不在主线程阻塞 IO。"""
+        prefix = f"[已拦截撤回 · {m.get('_revoke_tip') or '撤回'}] " if m.get("_revoked") else ""
         if m.get("type") in ("image", "emoji", "appmsg/emoji"):
             try:
                 preview = m.get("_preview_path")
@@ -511,13 +531,13 @@ class LivePage(QWidget):
                     h = QHBoxLayout(w)
                     h.setContentsMargins(6, 2, 6, 2)
                     h.addWidget(thumb)
-                    h.addWidget(QLabel(msg_preview(m, 100)))
+                    h.addWidget(QLabel(prefix + msg_preview(m, 100)))
                     h.addStretch(1)
                     self.table.setRowHeight(0, 64)
                     return w
             except Exception:
                 pass
-        return msg_preview(m, 100)
+        return prefix + msg_preview(m, 100)
 
     def _on_error(self, e: str):
         self.status.setText(f"出错: {e}")

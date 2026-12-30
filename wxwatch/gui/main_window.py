@@ -32,6 +32,7 @@ _NAV_ICON_STEMS = {
     "会话": "nav_chat",
     "导出记录": "nav_export",
     "消息查询": "nav_search",
+    "防撤回": "nav_revoke",
     "实时监听": "nav_live",
     "运行日志": "nav_log",
 }
@@ -207,6 +208,7 @@ class MainWindow(QMainWindow):
         from wxwatch.gui.page_home import HomePage
         from wxwatch.gui.page_live import LivePage
         from wxwatch.gui.page_log import LogPage
+        from wxwatch.gui.page_revoked import RevokedPage
         from wxwatch.gui.page_search import SearchPage
 
         self._imgkey_proc = None  # 需在页面前初始化：HomePage 构建时会查询守护状态
@@ -215,6 +217,7 @@ class MainWindow(QMainWindow):
             ("会话", ConversationsPage(self)),
             ("导出记录", ExportPage(self)),
             ("消息查询", SearchPage(self)),
+            ("防撤回", RevokedPage(self)),
             ("实时监听", LivePage(self)),
             ("运行日志", LogPage(self)),
         ]

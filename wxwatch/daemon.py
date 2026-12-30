@@ -46,6 +46,9 @@ class DaemonPaths:
     mirror_dir: Path
     db_path: Path
     events_jsonl: Path
+    revoked_jsonl: Path
+    revoked_media_dir: Path
+    staging_media_dir: Path
     status_file: Path
     pid_file: Path
     stop_file: Path
@@ -59,6 +62,9 @@ class DaemonPaths:
             mirror_dir=base / "mirror",
             db_path=base / "realtime.db",
             events_jsonl=base / "events.jsonl",
+            revoked_jsonl=base / "revoked_messages.jsonl",
+            revoked_media_dir=base / "revoked_media",
+            staging_media_dir=base / ".staging_media",
             status_file=base / "daemon.json",
             pid_file=base / "daemon.pid",
             stop_file=base / "daemon.stop",
@@ -68,6 +74,7 @@ class DaemonPaths:
     def ensure_dirs(self) -> None:
         self.daemon_dir.mkdir(parents=True, exist_ok=True)
         self.mirror_dir.mkdir(parents=True, exist_ok=True)
+        self.revoked_media_dir.mkdir(parents=True, exist_ok=True)
 
 
 def _atomic_write_json(path: Path, payload: dict) -> None:
@@ -174,6 +181,7 @@ class DaemonStore:
                     revoked      INTEGER NOT NULL DEFAULT 0,
                     revoked_at   REAL,
                     revoke_tip   TEXT,
+                    revoke_seq   INTEGER,
                     payload_json TEXT NOT NULL,
                     received_at  REAL NOT NULL,
                     UNIQUE(table_key, local_id)
@@ -186,6 +194,15 @@ class DaemonStore:
                 CREATE INDEX IF NOT EXISTS idx_rt_revoked_seq
                     ON realtime_messages(revoked, seq DESC);
                 """
+            )
+            cols = {
+                str(r[1]).lower()
+                for r in self._conn.execute("PRAGMA table_info(realtime_messages)").fetchall()
+            }
+            if "revoke_seq" not in cols:
+                self._conn.execute("ALTER TABLE realtime_messages ADD COLUMN revoke_seq INTEGER")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_rt_revoke_seq ON realtime_messages(revoke_seq)"
             )
             self._conn.commit()
 
@@ -311,6 +328,8 @@ class DaemonStore:
             msg["_revoked_at"] = row["revoked_at"]
             if row["revoke_tip"]:
                 msg["_revoke_tip"] = row["revoke_tip"]
+            if "revoke_seq" in row.keys() and row["revoke_seq"] is not None:
+                msg["_revoke_seq"] = int(row["revoke_seq"])
         return seq, msg
 
     def fetch_since(self, after_seq: int = 0, limit: int = 200) -> list[tuple[int, dict]]:
@@ -318,7 +337,7 @@ class DaemonStore:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT seq, payload_json, revoked, revoked_at, revoke_tip
+                SELECT seq, payload_json, revoked, revoked_at, revoke_tip, revoke_seq
                 FROM realtime_messages
                 WHERE seq > ?
                 ORDER BY seq ASC
@@ -334,7 +353,7 @@ class DaemonStore:
         with self._lock:
             rows = self._conn.execute(
                 f"""
-                SELECT seq, payload_json, revoked, revoked_at, revoke_tip
+                SELECT seq, payload_json, revoked, revoked_at, revoke_tip, revoke_seq
                 FROM realtime_messages
                 {where}
                 ORDER BY seq DESC
@@ -345,14 +364,14 @@ class DaemonStore:
         items = [self._unpack_row(r) for r in reversed(rows)]
         return items
 
-    # ---------- P1 防撤回预留能力 ----------
+    # ---------- P1 防撤回查询与归档能力 ----------
 
     def find_by_server_id(self, talker: str, server_id: int) -> tuple[int, dict] | None:
-        """按会话与微信服务端 msgid 查找已缓存的原消息（P1 防撤回直接复用）。"""
+        """按会话与微信服务端 msgid 查找已缓存的原消息。"""
         with self._lock:
             row = self._conn.execute(
                 """
-                SELECT seq, payload_json, revoked, revoked_at, revoke_tip
+                SELECT seq, payload_json, revoked, revoked_at, revoke_tip, revoke_seq
                 FROM realtime_messages
                 WHERE talker = ? AND server_id = ?
                 ORDER BY seq DESC
@@ -362,36 +381,218 @@ class DaemonStore:
             ).fetchone()
         return self._unpack_row(row) if row else None
 
+    def find_by_table_local(self, table_key: str, local_id: int) -> tuple[int, dict] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT seq, payload_json, revoked, revoked_at, revoke_tip, revoke_seq
+                FROM realtime_messages
+                WHERE table_key = ? AND local_id = ?
+                LIMIT 1
+                """,
+                (table_key, int(local_id)),
+            ).fetchone()
+        return self._unpack_row(row) if row else None
+
+    def list_recent_candidates(
+        self,
+        since_ts: float,
+        *,
+        file_since_ts: float | None = None,
+        limit: int = 300,
+    ) -> list[tuple[int, str, int, dict]]:
+        """返回近期窗口内尚未被撤回的非系统消息，用于原地 UPDATE 型撤回巡检。"""
+        f_since = float(file_since_ts if file_since_ts is not None else since_ts)
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT seq, table_key, local_id, payload_json, revoked, revoked_at, revoke_tip, revoke_seq
+                FROM realtime_messages
+                WHERE revoked = 0
+                  AND COALESCE(msg_type, '') != 'system'
+                  AND (
+                      received_at >= ?
+                      OR (msg_type IN ('appmsg/file', 'appmsg/file_forward') AND received_at >= ?)
+                  )
+                ORDER BY seq DESC
+                LIMIT ?
+                """,
+                (float(since_ts), f_since, max(1, int(limit))),
+            ).fetchall()
+        out: list[tuple[int, str, int, dict]] = []
+        for r in rows:
+            seq, msg = self._unpack_row(r)
+            out.append((seq, str(r["table_key"]), int(r["local_id"]), msg))
+        return out
+
     def mark_revoked(
         self,
         seq: int,
         *,
         revoke_tip: str | None = None,
         updated_payload: dict | None = None,
-    ) -> bool:
-        """将指定 seq 的缓存消息标记为被撤回（P1 防撤回直接复用）。"""
-        now = time.time()
+        revoked_at: float | None = None,
+    ) -> int:
+        """将指定 seq 的缓存消息幂等标记为被撤回，返回分配的 revoke_seq (>0)；若已撤回过或不存在返回 0。"""
+        now = float(revoked_at if revoked_at is not None else time.time())
         with self._lock:
+            row = self._conn.execute(
+                "SELECT revoked FROM realtime_messages WHERE seq = ?", (int(seq),)
+            ).fetchone()
+            if row is None or int(row["revoked"] or 0) == 1:
+                return 0
+            max_row = self._conn.execute(
+                "SELECT COALESCE(MAX(revoke_seq), 0) AS m FROM realtime_messages"
+            ).fetchone()
+            next_rseq = int(max_row["m"] if max_row else 0) + 1
             if updated_payload is not None:
+                payload_copy = dict(updated_payload)
+                payload_copy["_revoke_seq"] = next_rseq
                 cur = self._conn.execute(
                     """
                     UPDATE realtime_messages
-                    SET revoked = 1, revoked_at = ?, revoke_tip = ?, payload_json = ?
-                    WHERE seq = ?
+                    SET revoked = 1, revoked_at = ?, revoke_tip = ?, revoke_seq = ?, payload_json = ?
+                    WHERE seq = ? AND revoked = 0
                     """,
-                    (now, revoke_tip, json.dumps(updated_payload, ensure_ascii=False), int(seq)),
+                    (
+                        now,
+                        revoke_tip,
+                        next_rseq,
+                        json.dumps(payload_copy, ensure_ascii=False),
+                        int(seq),
+                    ),
                 )
             else:
                 cur = self._conn.execute(
                     """
                     UPDATE realtime_messages
-                    SET revoked = 1, revoked_at = ?, revoke_tip = ?
-                    WHERE seq = ?
+                    SET revoked = 1, revoked_at = ?, revoke_tip = ?, revoke_seq = ?
+                    WHERE seq = ? AND revoked = 0
                     """,
-                    (now, revoke_tip, int(seq)),
+                    (now, revoke_tip, next_rseq, int(seq)),
                 )
             self._conn.commit()
-            return bool(cur.rowcount)
+            return next_rseq if cur.rowcount else 0
+
+    def latest_revoke_seq(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(revoke_seq), 0) AS m FROM realtime_messages WHERE revoked = 1"
+            ).fetchone()
+            return int(row["m"]) if row else 0
+
+    def fetch_revoked_since(self, after_revoke_seq: int = 0, limit: int = 100) -> list[tuple[int, dict]]:
+        """按单调递增 revoke_seq 拉取最新被撤回的消息事件，供 GUI 实时提醒上屏。"""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT seq, payload_json, revoked, revoked_at, revoke_tip, revoke_seq
+                FROM realtime_messages
+                WHERE revoked = 1 AND COALESCE(revoke_seq, seq) > ?
+                ORDER BY COALESCE(revoke_seq, seq) ASC
+                LIMIT ?
+                """,
+                (int(after_revoke_seq), max(1, int(limit))),
+            ).fetchall()
+        out: list[tuple[int, dict]] = []
+        for r in rows:
+            seq, msg = self._unpack_row(r)
+            rseq = int(r["revoke_seq"] if r["revoke_seq"] is not None else seq)
+            out.append((rseq, msg))
+        return out
+
+    def find_revoked_for_talker(self, talker: str) -> tuple[dict[tuple[str, int], dict], dict[int, dict]]:
+        """返回某会话所有已拦截撤回消息的双索引：(by_(table_key,local_id), by_server_id)，供会话页原位恢复。"""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT seq, table_key, local_id, server_id, payload_json, revoked, revoked_at, revoke_tip, revoke_seq
+                FROM realtime_messages
+                WHERE revoked = 1 AND talker = ?
+                ORDER BY seq ASC
+                """,
+                (talker,),
+            ).fetchall()
+        by_tl: dict[tuple[str, int], dict] = {}
+        by_sid: dict[int, dict] = {}
+        for r in rows:
+            _seq, msg = self._unpack_row(r)
+            by_tl[(str(r["table_key"]), int(r["local_id"]))] = msg
+            if r["server_id"] is not None:
+                try:
+                    sid = int(r["server_id"])
+                    if sid > 0:
+                        by_sid[sid] = msg
+                except (TypeError, ValueError):
+                    pass
+        return by_tl, by_sid
+
+    def query_revoked(
+        self,
+        *,
+        talker: str | None = None,
+        type_filter: str | None = None,
+        keyword: str | None = None,
+        start_ts: float | None = None,
+        end_ts: float | None = None,
+        limit: int = 300,
+    ) -> list[dict]:
+        """多条件查询已拦截的撤回消息（按撤回发生时间倒序）。"""
+        conds = ["revoked = 1"]
+        params: list[object] = []
+        if talker:
+            conds.append("talker = ?")
+            params.append(talker)
+        if type_filter:
+            if type_filter == "emoji":
+                conds.append("msg_type IN ('emoji', 'appmsg/emoji')")
+            else:
+                conds.append("COALESCE(msg_type, '') LIKE ?")
+                params.append(f"{type_filter}%")
+        if start_ts is not None:
+            conds.append("COALESCE(revoked_at, timestamp, 0) >= ?")
+            params.append(float(start_ts))
+        if end_ts is not None:
+            conds.append("COALESCE(revoked_at, timestamp, 0) <= ?")
+            params.append(float(end_ts))
+        where_sql = " AND ".join(conds)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT seq, payload_json, revoked, revoked_at, revoke_tip, revoke_seq
+                FROM realtime_messages
+                WHERE {where_sql}
+                ORDER BY COALESCE(revoked_at, 0) DESC, seq DESC
+                LIMIT ?
+                """,
+                (*params, max(1, int(limit) * (3 if keyword else 1))),
+            ).fetchall()
+        kw = (keyword or "").strip().casefold()
+        results: list[dict] = []
+        for r in rows:
+            _seq, msg = self._unpack_row(r)
+            if kw:
+                haystack = " ".join(
+                    str(v or "")
+                    for v in (
+                        msg.get("content"),
+                        msg.get("title"),
+                        msg.get("desc"),
+                        msg.get("talker"),
+                        msg.get("talker_name"),
+                        msg.get("sender"),
+                        msg.get("sender_name"),
+                        msg.get("_revoke_tip"),
+                        (msg.get("file") or {}).get("name") if isinstance(msg.get("file"), dict) else "",
+                        (msg.get("quote") or {}).get("content") if isinstance(msg.get("quote"), dict) else "",
+                    )
+                ).casefold()
+                if kw not in haystack:
+                    continue
+            results.append(msg)
+            if len(results) >= max(1, int(limit)):
+                break
+        return results
 
 
 MessageHook = Callable[[dict, DaemonStore], None]
@@ -410,6 +611,7 @@ class WxWatchDaemon:
         reset_cursors: bool = False,
         write_jsonl: bool = True,
         verbose: bool = True,
+        enable_recall: bool = True,
         hooks: list[MessageHook] | None = None,
         decryptor=None,
         parser=None,
@@ -422,11 +624,13 @@ class WxWatchDaemon:
         self.reset_cursors = reset_cursors
         self.write_jsonl = write_jsonl
         self.verbose = verbose
+        self.enable_recall = enable_recall
         self.hooks: list[MessageHook] = list(hooks or [])
 
         self._injected_dec = decryptor
         self._injected_parser = parser
         self.store: DaemonStore | None = None
+        self.recall_guard = None
         self.watcher = None
 
         self._started_at = 0.0
@@ -446,7 +650,9 @@ class WxWatchDaemon:
         now = time.time()
         self._last_heartbeat = now
         total_stored = self.store.count_messages() if self.store is not None else 0
+        revoked_total = self.store.count_messages(revoked_only=True) if self.store is not None else 0
         latest_seq = self.store.latest_seq() if self.store is not None else 0
+        latest_rseq = self.store.latest_revoke_seq() if self.store is not None else 0
         payload = {
             "pid": os.getpid(),
             "state": self._state,
@@ -457,8 +663,12 @@ class WxWatchDaemon:
             "locked_tables": self._locked_tables,
             "captured_session": self._session_captured,
             "captured_total": total_stored,
+            "revoked_total": revoked_total,
             "latest_seq": latest_seq,
+            "latest_revoke_seq": latest_rseq,
             "db_path": str(self.paths.db_path),
+            "revoked_jsonl": str(self.paths.revoked_jsonl),
+            "revoked_media_dir": str(self.paths.revoked_media_dir),
             "log_path": str(self.paths.log_file),
             "last_error": self._last_error,
         }
@@ -488,6 +698,13 @@ class WxWatchDaemon:
             with contextlib.suppress(OSError):
                 with open(self.paths.events_jsonl, "a", encoding="utf-8") as handle:
                     handle.write(line + "\n")
+        if self.recall_guard is not None:
+            try:
+                if self.recall_guard.on_message(msg_with_seq, self.store):
+                    self._write_status()
+            except Exception as exc:
+                if self.verbose:
+                    print(f"[daemon][WARN] 防撤回处理异常: {exc}")
         for hook in self.hooks:
             try:
                 hook(msg_with_seq, self.store)
@@ -508,11 +725,22 @@ class WxWatchDaemon:
         now = time.time()
         if now - self._last_heartbeat >= HEARTBEAT_INTERVAL_SEC:
             self._write_status()
-        # 低频兜底增量扫描：防止个别系统/挂载路径遗漏 WAL mtime 文件事件
+        # 低频兜底增量扫描与原地 UPDATE 撤回巡检
         if self.watcher is not None and (now - self._last_poll >= POLL_FALLBACK_SEC):
             self._last_poll = now
             self.watcher.parser._msg_tables = None
             self.watcher.parse_once()
+            self._scan_revokes()
+
+    def _scan_revokes(self, _new_count: int = 0) -> None:
+        if self.recall_guard is None or self.store is None or self._stopping:
+            return
+        try:
+            if self.recall_guard.scan_inplace_revokes(self.store):
+                self._write_status()
+        except Exception as exc:
+            if self.verbose:
+                print(f"[daemon][WARN] 撤回巡检异常: {exc}")
 
     def request_stop(self) -> None:
         self._stopping = True
@@ -574,6 +802,19 @@ class WxWatchDaemon:
 
                 parser = Parser(dec, self.db_storage.parent)
 
+            if self.enable_recall:
+                from wxwatch.recall import RecallGuard
+
+                self.recall_guard = RecallGuard(
+                    self.paths,
+                    self.db_storage.parent,
+                    decryptor=dec,
+                    parser=parser,
+                    verbose=self.verbose,
+                )
+            else:
+                self.recall_guard = None
+
             from wxwatch.watcher import MessageWatcher
 
             self.watcher = MessageWatcher(
@@ -588,6 +829,7 @@ class WxWatchDaemon:
                 initial_cursors=initial_cursors,
                 on_cursors_changed=self.store.save_cursors,
                 on_tick=self._on_tick,
+                on_after_parse=self._scan_revokes,
             )
             self.watcher.start()
             self._write_status("stopped")
@@ -659,9 +901,13 @@ def get_daemon_status(daemon_dir: Path | None = None) -> dict:
         "locked_tables": int(data.get("locked_tables") or 0),
         "captured_session": int(data.get("captured_session") or 0),
         "captured_total": int(data.get("captured_total") or 0),
+        "revoked_total": int(data.get("revoked_total") or 0),
         "latest_seq": int(data.get("latest_seq") or 0),
+        "latest_revoke_seq": int(data.get("latest_revoke_seq") or 0),
         "daemon_dir": str(paths.daemon_dir),
         "db_path": str(paths.db_path),
+        "revoked_jsonl": str(paths.revoked_jsonl),
+        "revoked_media_dir": str(paths.revoked_media_dir),
         "log_path": str(paths.log_file),
         "last_error": data.get("last_error"),
     }

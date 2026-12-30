@@ -381,8 +381,62 @@ class Backend:
                 conn.close()
         out.sort(key=lambda m: (m.get("sort_seq") or 0, m.get("timestamp") or 0, m.get("local_id") or 0))
         if limit is not None:
-            return out[-limit:]
-        return out
+            out = out[-limit:]
+        return self._restore_revoked_in_chat(talker, out)
+
+    def _restore_revoked_in_chat(self, talker: str, msgs: list[dict]) -> list[dict]:
+        """若后台守护已拦截该会话中的撤回消息，在会话流中原位恢复撤回前的原始消息。"""
+        if not msgs:
+            return msgs
+        from wxwatch.daemon import DaemonPaths, DaemonStore
+        from wxwatch.recall import parse_revoke_xml
+
+        paths = DaemonPaths.from_dir(getattr(self, "daemon_dir", DAEMON_DIR))
+        if not paths.db_path.is_file():
+            return msgs
+        try:
+            with DaemonStore(paths.db_path) as store:
+                by_tl, by_sid = store.find_revoked_for_talker(talker)
+        except Exception:
+            return msgs
+        if not by_tl and not by_sid:
+            return msgs
+
+        existing_sids = {
+            int(m["server_id"])
+            for m in msgs
+            if m.get("type") != "system" and isinstance(m.get("server_id"), int) and m["server_id"] > 0
+        }
+        restored_list: list[dict] = []
+        for m in msgs:
+            tl_key = (str(m.get("table") or ""), int(m.get("local_id") or 0))
+            sid = m.get("server_id") if isinstance(m.get("server_id"), int) else None
+            if tl_key in by_tl:
+                orig = dict(by_tl[tl_key])
+                orig["_revoked"] = True
+                restored_list.append(orig)
+                continue
+            if m.get("type") == "system":
+                rev = parse_revoke_xml(m.get("content"))
+                if rev is not None:
+                    target_sid = rev.get("target_server_id") or sid
+                    if target_sid and int(target_sid) in by_sid and int(target_sid) not in existing_sids:
+                        orig = dict(by_sid[int(target_sid)])
+                        orig["_revoked"] = True
+                        if not orig.get("_revoke_tip"):
+                            orig["_revoke_tip"] = rev["tip"]
+                        restored_list.append(orig)
+                        continue
+            elif sid and sid in by_sid:
+                orig = dict(m)
+                cached = by_sid[sid]
+                orig["_revoked"] = True
+                orig["_revoke_tip"] = cached.get("_revoke_tip")
+                orig["_revoked_at"] = cached.get("_revoked_at")
+                restored_list.append(orig)
+                continue
+            restored_list.append(m)
+        return restored_list
 
     # ---------- 搜索（直接扫描加密消息库，不依赖先执行 parse） ----------
 
@@ -538,6 +592,47 @@ class Backend:
         paths = DaemonPaths.from_dir(self.daemon_dir)
         return DaemonStore(paths.db_path)
 
+    def revoked_messages(
+        self,
+        *,
+        talker: str | None = None,
+        type_filter: str | None = None,
+        keyword: str | None = None,
+        start_ts: float | None = None,
+        end_ts: float | None = None,
+        limit: int = 300,
+        prepare_preview: bool = False,
+    ) -> list[dict]:
+        """查询后台防撤回守护已拦截的消息记录（可选在后台线程预生成缩略预览路径）。"""
+        from wxwatch.daemon import DaemonPaths, DaemonStore
+
+        paths = DaemonPaths.from_dir(self.daemon_dir)
+        if not paths.db_path.is_file():
+            return []
+        with DaemonStore(paths.db_path) as store:
+            items = store.query_revoked(
+                talker=talker,
+                type_filter=type_filter,
+                keyword=keyword,
+                start_ts=start_ts,
+                end_ts=end_ts,
+                limit=limit,
+            )
+        if prepare_preview:
+            for m in items:
+                if m.get("_preview_path") and Path(str(m["_preview_path"])).is_file():
+                    continue
+                if m.get("type") in ("image", "video", "emoji", "appmsg/emoji"):
+                    try:
+                        preview, open_path = self.media_preview_for(m)
+                        if preview:
+                            m["_preview_path"] = preview
+                        if open_path and not m.get("_open_path"):
+                            m["_open_path"] = open_path
+                    except Exception:
+                        pass
+        return items
+
 
 def _norm_ts(ts) -> int | None:
     if ts is None:
@@ -593,10 +688,11 @@ def msg_preview(msg: dict, maxlen: int = 60) -> str:
             or "<voipmsg" in stripped
         ):
             import re as _re
-            # 撤回消息优先取 <replacemsg> 内文案
-            rm = _re.search(r"<replacemsg>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?<\/replacemsg>", p, _re.S)
-            if rm and rm.group(1).strip():
-                p = rm.group(1).strip()
+            from wxwatch.recall import parse_revoke_xml
+
+            rev = parse_revoke_xml(p)
+            if rev and rev.get("tip"):
+                p = rev["tip"]
             else:
                 # sysmsgtemplate：提取 <plain> 或 CDATA，否则剔除标签
                 cd = _re.findall(r"<!\[CDATA\[(.*?)\]\]>", p, _re.S)

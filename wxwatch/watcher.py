@@ -64,7 +64,7 @@ class MessageWatcher:
                  persist: bool = True, on_message=None,
                  skip_history: bool | None = None, on_ready=None,
                  initial_cursors: dict[str, int] | None = None,
-                 on_cursors_changed=None, on_tick=None):
+                 on_cursors_changed=None, on_tick=None, on_after_parse=None):
         """persist=False 时只解析不落盘（GUI 实时预览 / Daemon 自定义存储用）；
         skip_history: 启动时是否只采集当前最大游标而不吐出历史消息（默认 persist=False 时为 True，避免 GUI 灌入几十万条历史导致卡死）；
         on_message: 每条新消息的回调（在解析线程中调用）；
@@ -82,6 +82,7 @@ class MessageWatcher:
         self.on_ready = on_ready
         self.on_cursors_changed = on_cursors_changed
         self.on_tick = on_tick
+        self.on_after_parse = on_after_parse
         self._state_file = self.out_dir / "state.json"
         if initial_cursors is not None:
             self._cursors = dict(initial_cursors)
@@ -254,6 +255,14 @@ class MessageWatcher:
             self.refresh_conversations()
             if self.verbose:
                 print(f"[*] +{n} 条新消息 ({time.strftime('%H:%M:%S')})")
+        
+        # P1：WAL 触发增量解析后立即回调守护钩子，支持原地 UPDATE 型撤回的秒级检测
+        if self.on_after_parse is not None:
+            try:
+                self.on_after_parse(n)
+            except Exception as e:
+                if self.verbose:
+                    print(f"[WARN] on_after_parse 钩子执行失败: {e}")
 
     def stop(self):
         self._running = False

@@ -363,6 +363,14 @@ class BubbleMessage(QWidget):
         content = self._make_content(msg, sent)
         align = Qt.AlignmentFlag.AlignRight if sent else Qt.AlignmentFlag.AlignLeft
         box.addWidget(meta, 0, align)
+        if msg.get("_revoked"):
+            tip_txt = str(msg.get("_revoke_tip") or "已撤回")
+            rev_badge = QLabel(f"已拦截撤回 · {tip_txt}")
+            rev_badge.setStyleSheet(
+                "color:#DC2626; background:#FEF2F2; border:1px solid #FECACA;"
+                "border-radius:6px; padding:2px 8px; font-size:11px; font-weight:600;"
+            )
+            box.addWidget(rev_badge, 0, align)
         box.addWidget(content, 0, align)
 
         if sent:
@@ -386,11 +394,24 @@ class BubbleMessage(QWidget):
 
     def _make_text(self, msg: dict, sent: bool) -> QLabel:
         mtype = str(msg.get("type") or "")
-        if mtype in ("emoji", "appmsg/emoji"):
+        open_target: str | None = None
+        if mtype == "voice" and msg.get("_revoked_voice_path") and Path(str(msg["_revoked_voice_path"])).is_file():
+            open_target = str(msg["_revoked_voice_path"])
+            text = "▶ [语音] 点击播放已备份的撤回语音"
+        elif isinstance(msg.get("file"), dict) and msg["file"].get("path") and Path(str(msg["file"]["path"])).is_file():
+            open_target = str(msg["file"]["path"])
+            text = f"[文件] {msg['file'].get('name') or Path(open_target).name}（点击打开）"
+        elif mtype in ("emoji", "appmsg/emoji"):
             text = emoji_label(msg)
         else:
             text = msg_preview(msg, 400)
         content = QLabel(text)
+        if open_target:
+            content.setCursor(Qt.CursorShape.PointingHandCursor)
+            content.setToolTip(open_target)
+            content.mousePressEvent = lambda _e, target=open_target: QDesktopServices.openUrl(
+                QUrl.fromLocalFile(target)
+            )
         content.setWordWrap(True)
         content.setMaximumWidth(560)
         content.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)

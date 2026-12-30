@@ -193,14 +193,44 @@ def cmd_daemon(args):
             print(f"[*] 后台守护运行中: pid={st['pid']}  状态={st['state']}")
             print(f"    账号目录: {st.get('account') or '-'}")
             print(f"    锁定消息表: {st['locked_tables']} 张")
-            print(f"    本次捕获: {st['captured_session']} 条（累计入库 {st['captured_total']} 条）")
+            print(f"    本次捕获: {st['captured_session']} 条（累计入库 {st['captured_total']} 条，拦截撤回 {st['revoked_total']} 条）")
             print(f"    实时数据库: {st['db_path']}")
+            print(f"    撤回备份目录: {st['revoked_media_dir']}")
             print(f"    守护日志: {st['log_path']}")
         else:
             note = "（检测到上次异常退出残留记录）" if st.get("stale") else ""
             print(f"[*] 后台守护未运行{note}")
             if st.get("last_error"):
                 print(f"    最近错误: {st['last_error']}")
+        return
+
+    if action == "revokes":
+        import time
+        from wxwatch.daemon import DaemonPaths, DaemonStore
+
+        paths = DaemonPaths.from_dir(daemon_dir)
+        items = []
+        if paths.db_path.is_file():
+            with DaemonStore(paths.db_path) as store:
+                items = store.query_revoked(
+                    talker=getattr(args, "talker", None),
+                    keyword=getattr(args, "keyword", None),
+                    limit=int(getattr(args, "limit", 50) or 50),
+                )
+        if getattr(args, "json", False):
+            print(json.dumps(items, ensure_ascii=False, indent=2))
+            return
+        if not items:
+            print("[i] 当前暂无已拦截的撤回消息记录")
+            return
+        print(f"[*] 共 {len(items)} 条已拦截撤回消息（备份目录: {paths.revoked_media_dir}）：")
+        for idx, m in enumerate(items, 1):
+            rts = m.get("_revoked_at")
+            rt_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(rts)) if rts else "-"
+            chat = m.get("talker_name") or m.get("talker") or "?"
+            who = m.get("sender_name") or m.get("sender") or "?"
+            body = m.get("content") or m.get("title") or (m.get("file") or {}).get("name") or (m.get("media_files") or [""])[0]
+            print(f"  {idx}. [{rt_str}] {chat} | {who} ({m.get('type')}): {body}  <-- {m.get('_revoke_tip') or '撤回'}")
         return
 
     if action == "stop":
@@ -365,7 +395,7 @@ def cmd_status(_args):
 
     dst = get_daemon_status(DAEMON_DIR)
     if dst["running"]:
-        print(f"  运行中 ✅ pid={dst['pid']}，已锁定 {dst['locked_tables']} 张表，累计入库 {dst['captured_total']} 条")
+        print(f"  运行中 ✅ pid={dst['pid']}，已锁定 {dst['locked_tables']} 张表，累计入库 {dst['captured_total']} 条，拦截撤回 {dst['revoked_total']} 条")
     else:
         print("  未运行（可执行 `main.py daemon start` 独立后台挂载）")
 
@@ -393,16 +423,19 @@ def main():
     for name in ("decrypt", "schema-dump", "parse", "watch", "status"):
         sub.add_parser(name)
     sub.add_parser("gui", help="启动图形界面")
-    p_daemon = sub.add_parser("daemon", help="独立后台监听守护（可脱离主界面运行）")
-    p_daemon.add_argument("action", choices=("start", "stop", "status", "run"),
-                          help="start: 后台挂载 | stop: 停止 | status: 查看状态 | run: 前台守护运行")
+    p_daemon = sub.add_parser("daemon", help="独立后台监听与防撤回守护（可脱离主界面运行）")
+    p_daemon.add_argument("action", choices=("start", "stop", "status", "revokes", "run"),
+                          help="start: 后台挂载 | stop: 停止 | status: 查看状态 | revokes: 查看已拦截撤回 | run: 前台守护运行")
     p_daemon.add_argument("--db-storage", help="微信 db_storage 目录（默认自动检测）")
     p_daemon.add_argument("--daemon-dir", help="守护进程状态与实时库存储目录")
     p_daemon.add_argument("--include-history", action="store_true",
                           help="首次启动时不跳过历史消息（默认跳过历史，仅监听启动后新消息）")
     p_daemon.add_argument("--reset-cursors", action="store_true",
                           help="重置守护游标后重新按当前最新位置锁定")
-    p_daemon.add_argument("--json", action="store_true", help="以 JSON 输出状态（仅 status 有效）")
+    p_daemon.add_argument("--talker", help="按会话 username 筛选（仅 revokes 有效）")
+    p_daemon.add_argument("--keyword", help="按关键词筛选（仅 revokes 有效）")
+    p_daemon.add_argument("--limit", type=int, default=50, help="显示条数上限（仅 revokes 有效）")
+    p_daemon.add_argument("--json", action="store_true", help="以 JSON 输出结果（status / revokes 有效）")
     sub.add_parser("extract-image-key",
                    help="提取 V2 图片密钥（优先本机 kvcomm 离线推导，无需提权与看图）")
     sub.add_parser("watch-image-key",
