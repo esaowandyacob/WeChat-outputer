@@ -397,8 +397,8 @@ class MomentCardWidget(QFrame):
                         live_idx, live_med = live_video_by_idx[orig_idx]
                         tile.setToolTip("左键点击播放实况动态视频 · 右键可选择查看高清静态原图")
                         tile.clicked.connect(
-                            lambda f_id=feed_id_str, li=live_idx, lm=live_med: self._on_open_media(
-                                f_id, li, lm
+                            lambda f_id=feed_id_str, li=live_idx, lm=live_med, si=orig_idx, sm=med: self._on_open_media(
+                                f_id, li, lm, fallback=(si, sm)
                             )
                         )
                         tile.right_clicked.connect(
@@ -614,34 +614,67 @@ class _MomentsFeedWorker(QThread):
                         fid, idx, path = fut.result()
                     except Exception:
                         continue
-                    if path and not self._cancel:
-                        self.thumb_ready.emit(self.generation, fid, idx, path)
+                    if not self._cancel:
+                        self.thumb_ready.emit(self.generation, fid, idx, path or "")
         except Exception as exc:
             if not self._cancel:
                 self.failed.emit(self.generation, str(exc))
 
 
 class _MediaOpenWorker(QThread):
-    ready = Signal(str, bool)  # path, is_finder_cover_only
+    ready = Signal(str, str)  # path, note_kind ('hd' | 'finder_cover' | 'fallback_still' | 'fallback_thumb')
     failed = Signal(str)
 
-    def __init__(self, backend, feed_id: str, idx: int, med: dict):
+    def __init__(
+        self,
+        backend,
+        feed_id: str,
+        idx: int,
+        med: dict,
+        fallback: tuple[int, dict] | None = None,
+    ):
         super().__init__()
         self.backend = backend
         self.feed_id = feed_id
         self.idx = idx
         self.med = med
+        self.fallback = fallback
 
     def run(self):
         try:
-            # 严格获取全尺寸高清原图或完整 MP4 视频，绝不用 150px 模糊缩略图冒充原图
             path = self.backend.fetch_sns_media(
                 self.feed_id, self.idx, self.med, kind="full", allow_network=True
             )
             if path and Path(path).is_file():
-                self.ready.emit(path, bool(self.med.get("is_finder_cover")))
-            else:
-                self.failed.emit("该高清媒体在微信 CDN 已过期或当前网络暂不可达，请稍后重试")
+                if self.med.get("is_finder_cover"):
+                    note = "finder_cover"
+                elif Path(path).name.startswith("thm_") and self.med.get("role") != "link_cover":
+                    note = "fallback_thumb"
+                else:
+                    note = "hd"
+                self.ready.emit(path, note)
+                return
+
+            # 实况视频已在微信 CDN 过期时，自动回退打开对应的静态照片
+            if self.fallback is not None:
+                fb_idx, fb_med = self.fallback
+                fb_path = self.backend.fetch_sns_media(
+                    self.feed_id, fb_idx, fb_med, kind="full", allow_network=True
+                )
+                if fb_path and Path(fb_path).is_file():
+                    self.ready.emit(fb_path, "fallback_still")
+                    return
+
+            # 普通短视频 MP4 已在微信 CDN 过期时，尝试回退打开保留的视频封面图
+            if self.med.get("media_type") == "video":
+                cov_path = self.backend.fetch_sns_media(
+                    self.feed_id, self.idx, self.med, kind="thumb", allow_network=True
+                )
+                if cov_path and Path(cov_path).is_file():
+                    self.ready.emit(cov_path, "fallback_thumb")
+                    return
+
+            self.failed.emit("该媒体已被原作者删除或已在微信服务器彻底过期清理 (HTTP 404)")
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -1183,9 +1216,19 @@ class MomentsPage(QWidget):
             return
         tile = card.media_tiles.get(media_idx)
         if tile is not None:
-            tile.set_image_file(path)
+            if path:
+                tile.set_image_file(path)
+            else:
+                tile.setText("已过期")
 
-    def _open_media_item(self, feed_id: str, media_idx: int, med: dict):
+    def _open_media_item(
+        self,
+        feed_id: str,
+        media_idx: int,
+        med: dict,
+        *,
+        fallback: tuple[int, dict] | None = None,
+    ):
         b = self.main.backend
         if not b:
             return
@@ -1195,16 +1238,24 @@ class MomentsPage(QWidget):
             self.status.setText("正在下载并解密朋友圈视频…")
         else:
             self.status.setText("正在下载并解密全尺寸高清原图…")
-        w = _MediaOpenWorker(b, feed_id, media_idx, med)
+        w = _MediaOpenWorker(b, feed_id, media_idx, med, fallback=fallback)
         self._retain_worker(w)
         w.ready.connect(self._on_media_ready_to_open)
-        w.failed.connect(lambda err: self.status.setText(f"打开媒体失败：{err}"))
+        w.failed.connect(lambda err: self.status.setText(f"提示：{err}"))
         w.start()
 
-    def _on_media_ready_to_open(self, path: str, is_finder_cover: bool = False):
-        if is_finder_cover:
+    def _on_media_ready_to_open(self, path: str, note_kind: str = "hd"):
+        if note_kind == "finder_cover":
             self.status.setText(
                 f"已打开视频号高清封面（微信视频号正文流使用在线一次性密钥，仅支持在微信内播放）：{path}"
+            )
+        elif note_kind == "fallback_still":
+            self.status.setText(
+                f"该实况动态视频在微信服务器已过期，已自动为您打开保留的静态图片：{path}"
+            )
+        elif note_kind == "fallback_thumb":
+            self.status.setText(
+                f"该动态超清原文件在微信服务器已过期清理，已为您打开保留图片：{path}"
             )
         else:
             self.status.setText(f"已打开高清媒体：{path}")

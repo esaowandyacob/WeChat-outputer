@@ -738,6 +738,7 @@ def _normalize_image_bytes(data: bytes) -> bytes | None:
 
 _INFLIGHT_GUARD = threading.Lock()
 _INFLIGHT_LOCKS: dict[str, threading.Lock] = {}
+_DEAD_CDN_URLS: set[str] = set()  # 进程内缓存已确认 HTTP 400/403/404/410 过期的 CDN URL，避免重复等待
 
 
 def _slot_lock(key: str) -> threading.Lock:
@@ -751,32 +752,49 @@ def _slot_lock(key: str) -> threading.Lock:
         return lk
 
 
-def _http_download_cdn(url: str, timeout: float = 16.0) -> bytes | None:
-    """直连优先下载腾讯朋友圈 CDN 资源（带瞬时抖动重试），失败再回退系统代理。"""
+def _http_download_cdn_ex(url: str, timeout: float = 16.0) -> tuple[bytes | None, int]:
+    """直连优先下载朋友圈 CDN 资源，返回 (data, status_code_or_0)。确定性 4xx 过期立即返回不重试。"""
     if not url or not url.startswith(("http://", "https://")):
-        return None
+        return None, 0
     if os.environ.get("WECHAT_EXPORT_OFFLINE", "").strip() == "1":
-        return None
+        return None, 0
+    if url in _DEAD_CDN_URLS:
+        return None, 404
+
     headers = {"User-Agent": "MicroMessenger Client"}
     direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     default_opener = urllib.request.build_opener()
+    url_variants = [url]
+    if url.startswith("http://") and not url.startswith("http://127.0.0.1") and not url.startswith("http://localhost"):
+        url_variants.append("https://" + url[len("http://") :])
+
+    last_code = 0
     for attempt in range(2):
+        cand_url = url_variants[min(attempt, len(url_variants) - 1)]
         for opener in (direct_opener, default_opener):
             try:
-                req = urllib.request.Request(url, headers=headers)
+                req = urllib.request.Request(cand_url, headers=headers)
                 with opener.open(req, timeout=timeout) as resp:
                     if resp.status == 200:
                         data = resp.read()
                         if data:
-                            return data
+                            return data, 200
             except urllib.error.HTTPError as he:
-                if he.code in (400, 403, 404):
-                    return None
+                last_code = int(he.code)
+                if he.code in (400, 403, 404, 410):
+                    if len(_DEAD_CDN_URLS) < 8192:
+                        _DEAD_CDN_URLS.add(url)
+                    return None, last_code
             except Exception:
                 continue
         if attempt == 0:
             time.sleep(0.2)
-    return None
+    return None, last_code
+
+
+def _http_download_cdn(url: str, timeout: float = 16.0) -> bytes | None:
+    data, _code = _http_download_cdn_ex(url, timeout=timeout)
+    return data
 
 
 def _atomic_write_bytes(dst: Path, data: bytes) -> Path:
@@ -863,7 +881,7 @@ def resolve_or_fetch_sns_media(
         if is_video and kind == "full":
             v_url = med.get("full_url") or med.get("url") or ""
             v_key = int(med.get("url_key") or 0)
-            raw = _http_download_cdn(v_url, timeout=max(timeout, 28.0))
+            raw, _vcode = _http_download_cdn_ex(v_url, timeout=max(timeout, 28.0))
             if not raw:
                 return None
             dec_vid = isaac64_decrypt_media(raw, v_key, is_video=True)
@@ -875,16 +893,17 @@ def resolve_or_fetch_sns_media(
         t_key = int(med.get("thumb_key") or 0)
         f_url = med.get("full_url") or med.get("url") or ""
         f_key = int(med.get("url_key") or 0)
+        is_link_cover = med.get("role") == "link_cover"
 
-        if is_video or kind == "thumb":
-            # 视频封面或界面快速预览缩略图
+        # 链接分享卡片（如公众号/网易云音乐/QQ音乐）：其 <url> 常为网页或 MP3 音频流，封面图在 <thumb> 中
+        if is_video or kind == "thumb" or is_link_cover:
             attempts = []
             if t_url:
                 attempts.append(("thm", t_url, t_key))
             if not is_video and f_url and f_url != t_url:
                 attempts.append(("img", f_url, f_key))
             for tag_prefix, target_url, seed_key in attempts:
-                raw = _http_download_cdn(target_url, timeout=timeout)
+                raw, _c = _http_download_cdn_ex(target_url, timeout=timeout)
                 if not raw:
                     continue
                 dec = isaac64_decrypt_media(raw, seed_key, is_video=False)
@@ -894,25 +913,31 @@ def resolve_or_fetch_sns_media(
                     return _atomic_write_bytes(cache_dir / f"{tag_prefix}_{stable_id}{ext}", img_bytes)
             return None
 
-        # kind == "full" 且为图片：严格拉取高清原图 f_url！
+        # kind == "full" 且为朋友圈配图：第一优先严格拉取全尺寸高清原图 f_url（存 img_）
         primary_url = f_url or t_url
         primary_key = f_key if f_url else t_key
-        raw = _http_download_cdn(primary_url, timeout=max(timeout, 22.0))
+        raw, _fcode = _http_download_cdn_ex(primary_url, timeout=max(timeout, 22.0))
         if raw:
             dec = isaac64_decrypt_media(raw, primary_key, is_video=False)
             img_bytes = _normalize_image_bytes(dec)
             if img_bytes:
                 ext = _detect_img_ext(img_bytes)
                 return _atomic_write_bytes(cache_dir / f"img_{stable_id}{ext}", img_bytes)
-            # 仅当原图确认为 wxgf (HEVC) 且本机未安装 ffmpeg 无法转码时，才允许退回 JPEG 缩略图
-            if dec.startswith(b"wxgf") and t_url and t_url != primary_url:
-                raw_t = _http_download_cdn(t_url, timeout=timeout)
-                if raw_t:
-                    dec_t = isaac64_decrypt_media(raw_t, t_key, is_video=False)
-                    img_t = _normalize_image_bytes(dec_t)
-                    if img_t:
-                        ext = _detect_img_ext(img_t)
-                        return _atomic_write_bytes(cache_dir / f"thm_{stable_id}{ext}", img_t)
+
+        # 当高清原图已在微信 CDN 过期淘汰 (如 5~7 天前的动态返回 HTTP 404 X-ErrNo=-169) 或不可转码时，
+        # 自动优雅回退到保留的缩略图（存为 thm_，绝不写入 img_ 污染原图命名空间，确保不报错扑空）
+        for ext in (".jpg", ".png", ".webp", ".gif", ".bmp"):
+            existing_thm = cache_dir / f"thm_{stable_id}{ext}"
+            if existing_thm.is_file() and existing_thm.stat().st_size > 0:
+                return existing_thm
+        if t_url and t_url != primary_url:
+            raw_t, _tc = _http_download_cdn_ex(t_url, timeout=timeout)
+            if raw_t:
+                dec_t = isaac64_decrypt_media(raw_t, t_key, is_video=False)
+                img_t = _normalize_image_bytes(dec_t)
+                if img_t:
+                    ext = _detect_img_ext(img_t)
+                    return _atomic_write_bytes(cache_dir / f"thm_{stable_id}{ext}", img_t)
         return None
 
 

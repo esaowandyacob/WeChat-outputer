@@ -430,6 +430,10 @@ def test_full_vs_thumb_isolation_link_finder_cards_livephoto_click_and_emojis(mo
 
     class _DualHandler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
+            if "/expired/0" in self.path:
+                self.send_response(404)
+                self.end_headers()
+                return
             self.send_response(200)
             self.send_header("Content-Type", "image/jpeg")
             self.end_headers()
@@ -461,6 +465,20 @@ def test_full_vs_thumb_isolation_link_finder_cards_livephoto_click_and_emojis(mo
         assert p_thm is not None and p_thm.read_bytes() == small_thumb
         assert p_full is not None and p_full.read_bytes() == big_full
         assert len(p_full.read_bytes()) > len(p_thm.read_bytes())
+
+        # 当原图已在微信 CDN 404 过期淘汰时，kind="full" 优雅回退返回保留的 thm_ 图片（不报错扑空，也不污染 img_ 缓存）
+        exp_med = {
+            "id": "m_exp",
+            "media_type": "image",
+            "url": f"http://127.0.0.1:{port}/mmsns/expired/0",
+            "full_url": f"http://127.0.0.1:{port}/mmsns/expired/0",
+            "url_key": 0,
+            "thumb_url": f"http://127.0.0.1:{port}/mmsns/expired/150",
+            "full_thumb_url": f"http://127.0.0.1:{port}/mmsns/expired/150",
+            "thumb_key": 0,
+        }
+        p_exp = resolve_or_fetch_sns_media("f_exp", 0, exp_med, cdir, kind="full", allow_network=True)
+        assert p_exp is not None and p_exp.name.startswith("thm_") and p_exp.read_bytes() == small_thumb
     finally:
         srv.shutdown()
         srv.server_close()
@@ -521,10 +539,14 @@ def test_full_vs_thumb_isolation_link_finder_cards_livephoto_click_and_emojis(mo
         "likes": [],
         "comments": [],
     }
-    opened: list[tuple[str, int, dict]] = []
-    card = MomentCardWidget(live_feed, lambda fid, idx, med: opened.append((fid, idx, med)))
+    opened: list[tuple[str, int, dict, object]] = []
+    card = MomentCardWidget(
+        live_feed,
+        lambda fid, idx, med, **kw: opened.append((fid, idx, med, kw.get("fallback"))),
+    )
     assert len(card.media_tiles) == 1
     card.media_tiles[0].clicked.emit()
     assert len(opened) == 1
     assert opened[0][1] == 1 and opened[0][2]["is_live_photo"] is True
+    assert opened[0][3] is not None and opened[0][3][0] == 0
     card.deleteLater()
