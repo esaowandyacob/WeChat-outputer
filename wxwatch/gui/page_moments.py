@@ -19,6 +19,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QMenu,
     QDateEdit,
     QFileDialog,
     QFrame,
@@ -37,6 +38,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from wxwatch.emoji import render_wechat_text_html
 from wxwatch.gui import logbus
 from wxwatch.gui.backend import OUTPUT_DIR
 from wxwatch.gui.widgets import Avatar, make_button, make_step_badge
@@ -108,9 +110,10 @@ def _rounded_cover_pixmap(
 
 
 class _ClickableMediaTile(QLabel):
-    """朋友圈卡片中的单个图片/视频缩略图格子。"""
+    """朋友圈卡片中的单个图片/视频缩略图格子（支持左键点击与右键实况菜单）。"""
 
     clicked = Signal()
+    right_clicked = Signal(object)  # QPoint globalPos
 
     def __init__(
         self,
@@ -118,6 +121,7 @@ class _ClickableMediaTile(QLabel):
         height: int,
         *,
         crop_square: bool = True,
+        radius: int = 6,
         badge: str | None = None,
         placeholder: str = "加载中…",
     ):
@@ -125,29 +129,30 @@ class _ClickableMediaTile(QLabel):
         self._tile_w = width
         self._tile_h = height
         self._crop_square = crop_square
+        self._radius = radius
         self._badge = badge
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         if crop_square:
             self.setFixedSize(width, height)
         else:
-            self.setMinimumSize(110, 90)
+            self.setMinimumSize(min(110, width), min(90, height))
             self.setMaximumSize(width, height)
         self.setStyleSheet(
-            "background:#F1F5F9; color:#94A3B8; border:1px solid #E2E8F0;"
-            "border-radius:6px; font-size:11px;"
+            f"background:#F1F5F9; color:#94A3B8; border:1px solid #E2E8F0;"
+            f"border-radius:{radius}px; font-size:11px;"
         )
 
     def set_image_file(self, path: str | None) -> bool:
         if not path or not Path(path).is_file():
-            self.setText("图片未缓存")
+            self.setText("未缓存")
             return False
         pm = _rounded_cover_pixmap(
             path,
             self._tile_w,
             self._tile_h,
             crop_square=self._crop_square,
-            radius=6,
+            radius=self._radius,
             overlay_badge=self._badge,
         )
         if pm is None:
@@ -162,6 +167,13 @@ class _ClickableMediaTile(QLabel):
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit()
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.RightButton:
+            gpos = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else event.globalPos()
+            self.right_clicked.emit(gpos)
+            event.accept()
+            return
         super().mousePressEvent(event)
 
 
@@ -205,7 +217,7 @@ class MomentCardWidget(QFrame):
         hdr.addWidget(name_lab)
 
         t_label = str(feed.get("type_label") or "")
-        if t_label and t_label not in ("图文", "纯文字"):
+        if t_label and t_label not in ("图文", "纯文字", "链接分享"):
             tag_lab = QLabel(t_label)
             tag_lab.setStyleSheet(
                 "color:#64748B; background:#F1F5F9; border-radius:4px;"
@@ -215,10 +227,11 @@ class MomentCardWidget(QFrame):
         hdr.addStretch(1)
         body_col.addLayout(hdr)
 
-        # 2. 朋友圈正文
+        # 2. 朋友圈正文（原生渲染微信 [烟花]/[旺柴]/[破涕为笑] 等高清表情贴图）
         content_txt = str(feed.get("content") or "").strip()
         if content_txt:
-            text_lab = QLabel(content_txt)
+            text_lab = QLabel(render_wechat_text_html(content_txt, size_px=18))
+            text_lab.setTextFormat(Qt.TextFormat.RichText)
             text_lab.setWordWrap(True)
             text_lab.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             text_lab.setStyleSheet(
@@ -226,92 +239,185 @@ class MomentCardWidget(QFrame):
             )
             body_col.addWidget(text_lab)
 
-        # 3. 媒体区（单图自适应 / 4 图 2x2 田字格 / 九宫格 / 短视频 / 实况 LIVE）
+        card_kind = str(feed.get("card_kind") or "timeline_media")
         raw_media: list[dict] = list(feed.get("media") or [])
-        # 合并实况照片的附属视频标记到对应图片格上，避免一张实况图在网格里拆成两个格子
-        live_video_by_idx: dict[int, tuple[int, dict]] = {}
-        display_entries: list[tuple[int, dict]] = []
-        for idx, med in enumerate(raw_media):
-            if med.get("is_live_photo") and display_entries:
-                prev_idx, _ = display_entries[-1]
-                live_video_by_idx[prev_idx] = (idx, med)
-                continue
-            display_entries.append((idx, med))
+        feed_id_str = str(feed.get("feed_id") or "0")
 
-        if display_entries:
-            grid_wrap = QWidget()
-            grid_wrap.setStyleSheet("background:transparent;")
-            grid = QGridLayout(grid_wrap)
-            grid.setContentsMargins(0, 2, 0, 2)
-            grid.setHorizontalSpacing(5)
-            grid.setVerticalSpacing(5)
-
-            n_items = len(display_entries)
-            cols = 1 if n_items == 1 else (2 if n_items == 4 else 3)
-
-            for pos_i, (orig_idx, med) in enumerate(display_entries[:9]):
-                is_vid = med.get("media_type") == "video"
-                has_live = orig_idx in live_video_by_idx
-                badge = "▶ 视频" if is_vid else ("LIVE" if has_live else None)
-                if n_items == 1:
-                    tile = _ClickableMediaTile(
-                        230,
-                        230,
-                        crop_square=False,
-                        badge=badge,
-                        placeholder="▶ 点击加载视频" if is_vid else "加载图片…",
-                    )
-                else:
-                    tile = _ClickableMediaTile(
-                        104,
-                        104,
-                        crop_square=True,
-                        badge=badge,
-                        placeholder="▶ 视频" if is_vid else "加载中…",
-                    )
-                if med.get("_preview_path"):
-                    tile.set_image_file(med.get("_preview_path"))
-                # 点击打开：若是实况或视频，支持打开原图或视频
-                target_idx, target_med = (
-                    live_video_by_idx[orig_idx] if (has_live and is_vid) else (orig_idx, med)
-                )
-                tile.setToolTip("点击查看高清原图 / 播放视频")
-                tile.clicked.connect(
-                    lambda f_id=str(feed.get("feed_id") or "0"), i=target_idx, m=target_med: self._on_open_media(
-                        f_id, i, m
-                    )
-                )
-                self.media_tiles[orig_idx] = tile
-                grid.addWidget(tile, pos_i // cols, pos_i % cols, Qt.AlignmentFlag.AlignLeft)
-
-            grid.setColumnStretch(cols, 1)
-            body_col.addWidget(grid_wrap)
-
-        # 4. 链接 / 音乐 / 视频号分享条
-        share_title = str(feed.get("title") or "").strip()
-        share_url = str(feed.get("link_url") or "").strip()
-        if share_title or share_url:
+        if card_kind == "link_card":
+            # 3A. 公众号文章 / 网页链接 / 音乐 / 小程序：原版微信「左 46x46 缩略图 + 右标题摘要」一体式可点击横卡
+            share_title = str(feed.get("title") or "").strip()
+            share_url = str(feed.get("link_url") or "").strip()
             share_bar = QFrame()
+            share_bar.setMaximumWidth(470)
             share_bar.setStyleSheet(
-                "QFrame { background:#F7F7F7; border:1px solid #ECEEF2; border-radius:6px; }"
+                "QFrame { background:#F7F7F7; border:1px solid #ECEEF2; border-radius:5px; }"
+                "QFrame:hover { background:#EFEFEF; }"
             )
-            sl = QVBoxLayout(share_bar)
-            sl.setContentsMargins(11, 8, 11, 8)
-            sl.setSpacing(3)
-            st_lab = QLabel(f"🔗  {share_title or share_url}")
+            sh_row = QHBoxLayout(share_bar)
+            sh_row.setContentsMargins(8, 7, 11, 7)
+            sh_row.setSpacing(10)
+
+            def _open_link():
+                if share_url.startswith(("http://", "https://")):
+                    QDesktopServices.openUrl(QUrl(share_url))
+                elif raw_media:
+                    self._on_open_media(feed_id_str, 0, raw_media[0])
+
+            if raw_media:
+                cover_tile = _ClickableMediaTile(
+                    46, 46, crop_square=True, radius=4, badge=None, placeholder="🔗"
+                )
+                if raw_media[0].get("_preview_path"):
+                    cover_tile.set_image_file(raw_media[0].get("_preview_path"))
+                cover_tile.clicked.connect(_open_link)
+                self.media_tiles[0] = cover_tile
+                sh_row.addWidget(cover_tile, 0, Qt.AlignmentFlag.AlignVCenter)
+            else:
+                icon_box = QLabel("🔗")
+                icon_box.setFixedSize(44, 44)
+                icon_box.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                icon_box.setStyleSheet(
+                    "background:#E2E8F0; color:#64748B; border-radius:4px; font-size:18px; border:none;"
+                )
+                sh_row.addWidget(icon_box, 0, Qt.AlignmentFlag.AlignVCenter)
+
+            txt_col = QVBoxLayout()
+            txt_col.setContentsMargins(0, 0, 0, 0)
+            txt_col.setSpacing(2)
+            st_lab = QLabel(render_wechat_text_html(share_title or share_url or "分享链接", preserve_newlines=False))
+            st_lab.setTextFormat(Qt.TextFormat.RichText)
             st_lab.setWordWrap(True)
-            st_lab.setStyleSheet("color:#1E293B; font-size:13px; font-weight:600; border:none; background:transparent;")
-            sl.addWidget(st_lab)
+            st_lab.setStyleSheet(
+                "color:#191919; font-size:13.5px; font-weight:500; border:none; background:transparent;"
+            )
+            txt_col.addWidget(st_lab)
             if feed.get("desc"):
-                sd_lab = QLabel(str(feed["desc"]))
-                sd_lab.setWordWrap(True)
-                sd_lab.setStyleSheet("color:#64748B; font-size:12px; border:none; background:transparent;")
-                sl.addWidget(sd_lab)
+                sd_lab = QLabel(str(feed["desc"])[:90])
+                sd_lab.setWordWrap(False)
+                sd_lab.setStyleSheet("color:#888888; font-size:11.5px; border:none; background:transparent;")
+                txt_col.addWidget(sd_lab)
+            sh_row.addLayout(txt_col, 1)
+
             if share_url.startswith(("http://", "https://")):
                 share_bar.setCursor(Qt.CursorShape.PointingHandCursor)
                 share_bar.setToolTip(share_url)
-                share_bar.mousePressEvent = lambda _e, u=share_url: QDesktopServices.openUrl(QUrl(u))
+                share_bar.mousePressEvent = lambda _e: _open_link()
             body_col.addWidget(share_bar)
+
+        elif card_kind == "finder_card":
+            # 3B. 视频号专属封面卡片（高清封面 + 视频号作者与简介）
+            finfo = feed.get("finder") or {}
+            fnick = str(finfo.get("nickname") or feed.get("title") or "视频号").strip()
+            fdesc = str(finfo.get("desc") or feed.get("desc") or "").strip()
+            playable = bool(finfo.get("playable_video"))
+
+            f_wrap = QFrame()
+            f_wrap.setMaximumWidth(236)
+            f_wrap.setStyleSheet(
+                "QFrame { background:#F7F7F7; border:1px solid #ECEEF2; border-radius:8px; }"
+            )
+            fwl = QVBoxLayout(f_wrap)
+            fwl.setContentsMargins(7, 7, 7, 8)
+            fwl.setSpacing(6)
+
+            if raw_media:
+                badge = "▶ 视频号" if playable else "视频号封面"
+                ftile = _ClickableMediaTile(
+                    220, 240, crop_square=False, radius=6, badge=badge, placeholder="加载视频号封面…"
+                )
+                if raw_media[0].get("_preview_path"):
+                    ftile.set_image_file(raw_media[0].get("_preview_path"))
+                ftile.setToolTip(
+                    "点击播放视频号" if playable else "点击查看高清封面（视频号正文采用微信在线一次性密钥流）"
+                )
+                ftile.clicked.connect(
+                    lambda f_id=feed_id_str, m=raw_media[0]: self._on_open_media(f_id, 0, m)
+                )
+                self.media_tiles[0] = ftile
+                fwl.addWidget(ftile, 0, Qt.AlignmentFlag.AlignLeft)
+
+            ftag = QLabel(f"🎬 视频号 · {fnick}")
+            ftag.setWordWrap(True)
+            ftag.setStyleSheet("color:#EA580C; font-size:12px; font-weight:700; border:none; background:transparent;")
+            fwl.addWidget(ftag)
+            if fdesc:
+                fd_lab = QLabel(render_wechat_text_html(fdesc[:80], size_px=15, preserve_newlines=False))
+                fd_lab.setTextFormat(Qt.TextFormat.RichText)
+                fd_lab.setWordWrap(True)
+                fd_lab.setStyleSheet("color:#475569; font-size:12px; border:none; background:transparent;")
+                fwl.addWidget(fd_lab)
+            body_col.addWidget(f_wrap)
+
+        else:
+            # 3C. 普通图文九宫格 / 短视频 / 实况照片（左键点击播放实况动态，右键可选查看高清静态原图）
+            live_video_by_idx: dict[int, tuple[int, dict]] = {}
+            display_entries: list[tuple[int, dict]] = []
+            for idx, med in enumerate(raw_media):
+                if med.get("is_live_photo") and display_entries:
+                    prev_idx, _ = display_entries[-1]
+                    live_video_by_idx[prev_idx] = (idx, med)
+                    continue
+                display_entries.append((idx, med))
+
+            if display_entries:
+                grid_wrap = QWidget()
+                grid_wrap.setStyleSheet("background:transparent;")
+                grid = QGridLayout(grid_wrap)
+                grid.setContentsMargins(0, 2, 0, 2)
+                grid.setHorizontalSpacing(5)
+                grid.setVerticalSpacing(5)
+
+                n_items = len(display_entries)
+                cols = 1 if n_items == 1 else (2 if n_items == 4 else 3)
+
+                for pos_i, (orig_idx, med) in enumerate(display_entries[:9]):
+                    is_vid = med.get("media_type") == "video"
+                    has_live = orig_idx in live_video_by_idx
+                    badge = "▶ 视频" if is_vid else ("● LIVE" if has_live else None)
+                    if n_items == 1:
+                        tile = _ClickableMediaTile(
+                            230,
+                            230,
+                            crop_square=False,
+                            badge=badge,
+                            placeholder="▶ 点击播放视频" if is_vid else "加载图片…",
+                        )
+                    else:
+                        tile = _ClickableMediaTile(
+                            104,
+                            104,
+                            crop_square=True,
+                            badge=badge,
+                            placeholder="▶ 视频" if is_vid else "加载中…",
+                        )
+                    if med.get("_preview_path"):
+                        tile.set_image_file(med.get("_preview_path"))
+
+                    if has_live:
+                        live_idx, live_med = live_video_by_idx[orig_idx]
+                        tile.setToolTip("左键点击播放实况动态视频 · 右键可选择查看高清静态原图")
+                        tile.clicked.connect(
+                            lambda f_id=feed_id_str, li=live_idx, lm=live_med: self._on_open_media(
+                                f_id, li, lm
+                            )
+                        )
+                        tile.right_clicked.connect(
+                            lambda gpos, f_id=feed_id_str, si=orig_idx, sm=med, li=live_idx, lm=live_med: self._show_live_menu(
+                                gpos, f_id, si, sm, li, lm
+                            )
+                        )
+                    else:
+                        tile.setToolTip("点击播放短视频" if is_vid else "点击查看全尺寸高清原图")
+                        tile.clicked.connect(
+                            lambda f_id=feed_id_str, i=orig_idx, m=med: self._on_open_media(
+                                f_id, i, m
+                            )
+                        )
+                    self.media_tiles[orig_idx] = tile
+                    grid.addWidget(tile, pos_i // cols, pos_i % cols, Qt.AlignmentFlag.AlignLeft)
+
+                grid.setColumnStretch(cols, 1)
+                body_col.addWidget(grid_wrap)
 
         # 5. 地理位置 + 发布时间底栏
         meta_row = QHBoxLayout()
@@ -366,7 +472,7 @@ class MomentCardWidget(QFrame):
             for cm in comments:
                 who = html.escape(str(cm.get("display_name") or cm.get("username") or "?"))
                 reply_to = str(cm.get("reply_to_name") or "").strip()
-                body = html.escape(str(cm.get("content") or ""))
+                body = render_wechat_text_html(str(cm.get("content") or ""), size_px=16, preserve_newlines=False)
                 if reply_to:
                     rich = (
                         f"<span style='color:#576B95;font-weight:600;'>{who}</span>"
@@ -385,6 +491,24 @@ class MomentCardWidget(QFrame):
             body_col.addWidget(social_box)
 
         outer.addLayout(body_col, 1)
+
+    def _show_live_menu(
+        self,
+        global_pos,
+        feed_id: str,
+        still_idx: int,
+        still_med: dict,
+        live_idx: int,
+        live_med: dict,
+    ):
+        menu = QMenu(self)
+        act_live = menu.addAction("▶ 播放实况动态视频（LivePhoto）")
+        act_still = menu.addAction("🖼 查看全尺寸高清静态原图")
+        chosen = menu.exec(global_pos)
+        if chosen == act_live:
+            self._on_open_media(feed_id, live_idx, live_med)
+        elif chosen == act_still:
+            self._on_open_media(feed_id, still_idx, still_med)
 
 
 # ---------- 后台工作线程 ----------
@@ -498,7 +622,7 @@ class _MomentsFeedWorker(QThread):
 
 
 class _MediaOpenWorker(QThread):
-    ready = Signal(str)
+    ready = Signal(str, bool)  # path, is_finder_cover_only
     failed = Signal(str)
 
     def __init__(self, backend, feed_id: str, idx: int, med: dict):
@@ -510,15 +634,14 @@ class _MediaOpenWorker(QThread):
 
     def run(self):
         try:
+            # 严格获取全尺寸高清原图或完整 MP4 视频，绝不用 150px 模糊缩略图冒充原图
             path = self.backend.fetch_sns_media(
                 self.feed_id, self.idx, self.med, kind="full", allow_network=True
             )
-            if not path and self.med.get("_preview_path"):
-                path = str(self.med["_preview_path"])
             if path and Path(path).is_file():
-                self.ready.emit(path)
+                self.ready.emit(path, bool(self.med.get("is_finder_cover")))
             else:
-                self.failed.emit("该媒体在微信服务器已过期或当前网络不可达")
+                self.failed.emit("该高清媒体在微信 CDN 已过期或当前网络暂不可达，请稍后重试")
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -1066,15 +1189,25 @@ class MomentsPage(QWidget):
         b = self.main.backend
         if not b:
             return
-        self.status.setText("正在获取高清朋友圈媒体…")
+        if med.get("is_live_photo"):
+            self.status.setText("正在下载并解密实况动态视频（LivePhoto）…")
+        elif med.get("media_type") == "video":
+            self.status.setText("正在下载并解密朋友圈视频…")
+        else:
+            self.status.setText("正在下载并解密全尺寸高清原图…")
         w = _MediaOpenWorker(b, feed_id, media_idx, med)
         self._retain_worker(w)
         w.ready.connect(self._on_media_ready_to_open)
         w.failed.connect(lambda err: self.status.setText(f"打开媒体失败：{err}"))
         w.start()
 
-    def _on_media_ready_to_open(self, path: str):
-        self.status.setText(f"已打开媒体：{path}")
+    def _on_media_ready_to_open(self, path: str, is_finder_cover: bool = False):
+        if is_finder_cover:
+            self.status.setText(
+                f"已打开视频号高清封面（微信视频号正文流使用在线一次性密钥，仅支持在微信内播放）：{path}"
+            )
+        else:
+            self.status.setText(f"已打开高清媒体：{path}")
         QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
     # ---------- 导出与进度条 + 成功/失败弹窗 ----------

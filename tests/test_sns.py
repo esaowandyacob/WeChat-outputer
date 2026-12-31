@@ -411,3 +411,120 @@ def test_encrypted_sns_db_filter_export_and_moments_feed_gui(tmp_path: Path):
     page.close()
     page.deleteLater()
     app.processEvents()
+
+
+def test_full_vs_thumb_isolation_link_finder_cards_livephoto_click_and_emojis(monkeypatch, tmp_path: Path):
+    monkeypatch.delenv("WECHAT_EXPORT_OFFLINE", raising=False)
+    from wxwatch.emoji import render_wechat_text_html, replace_wechat_text_emojis
+
+    # 1. 验证微信内置 [表情] 渲染（不再残留 [烟花] / [旺柴] / [微笑] 方括号文本）
+    plain_em = replace_wechat_text_emojis("新年快乐[烟花][旺柴][微笑]普通[非表情词]")
+    assert "[烟花]" not in plain_em and "[旺柴]" not in plain_em and "[微笑]" not in plain_em
+    assert "[非表情词]" in plain_em
+    html_em = render_wechat_text_html("庆祝一下[烟花][破涕为笑]")
+    assert "[烟花]" not in html_em or "data:image/png;base64," in html_em
+
+    # 2. 验证缩略图缓存 thm_ 与高清原图 img_ 严格隔离：先下 thumb 再取 full 必须命中高清大图而非模糊小图
+    small_thumb = JPEG_SAMPLE
+    big_full = JPEG_SAMPLE[:-2] + (b"HD_PAYLOAD" * 400) + b"\xff\xd9"
+
+    class _DualHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.end_headers()
+            if "/150" in self.path:
+                self.wfile.write(small_thumb)
+            else:
+                self.wfile.write(big_full)
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DualHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        cdir = tmp_path / "dual_cache"
+        med_entry = {
+            "id": "m_hd",
+            "media_type": "image",
+            "url": f"http://127.0.0.1:{port}/mmsns/pic/0",
+            "full_url": f"http://127.0.0.1:{port}/mmsns/pic/0",
+            "url_key": 0,
+            "thumb_url": f"http://127.0.0.1:{port}/mmsns/pic/150",
+            "full_thumb_url": f"http://127.0.0.1:{port}/mmsns/pic/150",
+            "thumb_key": 0,
+        }
+        p_thm = resolve_or_fetch_sns_media("f_hd", 0, med_entry, cdir, kind="thumb", allow_network=True)
+        p_full = resolve_or_fetch_sns_media("f_hd", 0, med_entry, cdir, kind="full", allow_network=True)
+        assert p_thm is not None and p_thm.read_bytes() == small_thumb
+        assert p_full is not None and p_full.read_bytes() == big_full
+        assert len(p_full.read_bytes()) > len(p_thm.read_bytes())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 3. 验证公众号链接（card_kind == 'link_card'）与视频号（card_kind == 'finder_card'）结构化解析与一体式 HTML 渲染
+    link_xml = (
+        "<SnsDataItem><TimelineObject><id>8001</id><username>wxid_a</username><createTime>1767080000</createTime>"
+        "<contentDesc>推荐好文[烟花]</contentDesc><sourceNickName>技术公众号</sourceNickName>"
+        "<ContentObject><type>3</type><title>深度解析系统架构</title>"
+        "<contentUrl>https://mp.weixin.qq.com/s/demo123</contentUrl>"
+        "<mediaList><media><id>91</id><type>2</type><thumb>http://example.com/t.jpg</thumb><url>http://example.com/u.jpg</url></media></mediaList>"
+        "</ContentObject></TimelineObject></SnsDataItem>"
+    )
+    finder_xml = (
+        "<SnsDataItem><TimelineObject><id>8002</id><username>wxid_b</username><createTime>1767080100</createTime>"
+        "<ContentObject><type>28</type><title>当前微信版本不支持展示该内容，请升级至最新版本。</title>"
+        "<mediaList/>"
+        "<finderFeed><objectId>99001</objectId><nickname>摄影频道</nickname><desc>日落延时摄影[旺柴]</desc>"
+        "<mediaList><media><mediaType>4</mediaType>"
+        "<url>https://finder.video.qq.com/stodownload?encfilekey=abc</url>"
+        "<coverUrl>https://finder.video.qq.com/cover.jpg</coverUrl>"
+        "</media></mediaList></finderFeed></ContentObject></TimelineObject></SnsDataItem>"
+    )
+    link_feed = parse_sns_xml(link_xml, tid=8001)
+    finder_feed = parse_sns_xml(finder_xml, tid=8002)
+    assert link_feed is not None and link_feed["card_kind"] == "link_card"
+    assert link_feed["media"][0]["role"] == "link_cover"
+    assert finder_feed is not None and finder_feed["card_kind"] == "finder_card"
+    # 过滤掉 '当前微信版本不支持...' 占位废话标题
+    assert "当前微信版本不支持" not in finder_feed["title"]
+    assert finder_feed["finder"]["nickname"] == "摄影频道"
+    assert finder_feed["media"][0]["role"] == "finder_cover"
+
+    exp = export_moments_to_dir([link_feed, finder_feed], tmp_path / "cards_html", fmt="html", include_media=False)
+    rendered_html = exp["out_file"].read_text(encoding="utf-8")
+    assert "class='link-card'" in rendered_html
+    assert "深度解析系统架构" in rendered_html
+    assert "当前微信版本不支持" not in rendered_html
+
+    # 4. 验证 GUI MomentCardWidget 点击实况照片（LivePhoto）格子时触发的是实况视频（is_live_photo=True）而非静态图
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    QtWidgets = pytest.importorskip("PySide6.QtWidgets")
+    from wxwatch.gui.page_moments import MomentCardWidget
+
+    _app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    live_feed = {
+        "feed_id": "8003",
+        "username": "wxid_c",
+        "display_name": "测试实况",
+        "type_label": "实况图文",
+        "card_kind": "timeline_media",
+        "content": "实况测试[烟花]",
+        "time": "2026-12-30 18:00:00",
+        "media": [
+            {"id": "s1", "media_type": "image", "has_live_video": True},
+            {"id": "s1_live", "media_type": "video", "is_live_photo": True},
+        ],
+        "likes": [],
+        "comments": [],
+    }
+    opened: list[tuple[str, int, dict]] = []
+    card = MomentCardWidget(live_feed, lambda fid, idx, med: opened.append((fid, idx, med)))
+    assert len(card.media_tiles) == 1
+    card.media_tiles[0].clicked.emit()
+    assert len(opened) == 1
+    assert opened[0][1] == 1 and opened[0][2]["is_live_photo"] is True
+    card.deleteLater()

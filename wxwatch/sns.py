@@ -26,6 +26,7 @@ import re
 import shutil
 import struct
 import tempfile
+import threading
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -375,26 +376,40 @@ def parse_sns_xml(
     raw_ctype = _int_or_zero(co.findtext("type")) if co is not None else 2
     type_code, type_label = SNS_CONTENT_TYPES.get(raw_ctype, (f"type_{raw_ctype}", "动态"))
     share_title = ((co.findtext("title") or "") if co is not None else "").strip()
+    if share_title.startswith("当前微信版本不支持展示该内容"):
+        share_title = ""
     share_desc = ((co.findtext("description") or "") if co is not None else "").strip()
     share_url = ((co.findtext("contentUrl") or "") if co is not None else "").strip()
+    source_nick = (tl.findtext("sourceNickName") or tl.findtext("publicUserName") or "").strip()
+    if source_nick and not share_desc:
+        share_desc = source_nick
+
+    finder_node = co.find("finderFeed") if co is not None else None
+    is_finder_card = raw_ctype in (28, 34, 50) or finder_node is not None
+    is_link_card = (
+        not is_finder_card
+        and (
+            raw_ctype in (3, 4, 5, 26, 36, 42)
+            or (bool(share_url) and raw_ctype not in (1, 2, 15, 54))
+        )
+    )
+    card_kind = "finder_card" if is_finder_card else ("link_card" if is_link_card else "timeline_media")
+    finder_info: dict | None = None
 
     if co is not None:
-        finder = co.find("finderFeed")
-        if finder is not None:
-            f_nick = (finder.findtext("nickname") or "").strip()
-            f_desc = (finder.findtext("desc") or "").strip()
-            if not share_title:
-                share_title = "：".join(p for p in (f_nick, f_desc) if p)[:160]
         music = co.find("musicShareItem")
         if music is not None:
             singer = (music.findtext("mvSingerName") or "").strip()
+            album = (music.findtext("mvAlbumName") or "").strip()
             if singer and share_title and singer not in share_title:
                 share_title = f"{share_title} - {singer}"
+            if album and not share_desc:
+                share_desc = album
 
-    # 媒体列表（九宫格图片 / 短视频 / 实况图文视频）
+    # 媒体列表：严格只取 ContentObject 直接子级 mediaList/media，避免误混入 finderFeed 子节点
     media_items: list[dict] = []
     if co is not None:
-        for med in co.findall(".//mediaList/media"):
+        for med in co.findall("mediaList/media"):
             mid = (med.findtext("id") or "").strip()
             mtype = _int_or_zero(med.findtext("type"))  # 2: 图片, 4/6: 视频
             url_el = med.find("url")
@@ -424,30 +439,33 @@ def parse_sns_xml(
                 else 0.0
             )
             m_title = (med.findtext("title") or "").strip()
-            is_vid = mtype in (4, 6) or raw_ctype == 15
+            if m_title and not share_title and is_link_card:
+                share_title = m_title
+            is_vid = (not is_link_card) and (mtype in (4, 6) or raw_ctype == 15)
 
-            media_items.append(
-                {
-                    "id": mid,
-                    "media_type": "video" if is_vid else "image",
-                    "raw_media_type": mtype,
-                    "url": url,
-                    "full_url": build_sns_cdn_url(url, u_tok, u_eidx),
-                    "url_key": u_key or enc_key,
-                    "thumb_url": thumb,
-                    "full_thumb_url": build_sns_cdn_url(thumb, t_tok, t_eidx),
-                    "thumb_key": t_key or enc_key,
-                    "md5": u_md5,
-                    "video_md5": v_md5,
-                    "encrypted": bool((u_key or enc_key or t_key) or enc_val not in ("", "0")),
-                    "width": width,
-                    "height": height,
-                    "total_size": total_size,
-                    "duration": duration,
-                    "title": m_title,
-                    "local_path": None,
-                }
-            )
+            item_entry = {
+                "id": mid,
+                "role": "link_cover" if is_link_card else "timeline",
+                "media_type": "video" if is_vid else "image",
+                "raw_media_type": mtype,
+                "url": url,
+                "full_url": build_sns_cdn_url(url, u_tok, u_eidx),
+                "url_key": u_key or enc_key,
+                "thumb_url": thumb,
+                "full_thumb_url": build_sns_cdn_url(thumb, t_tok, t_eidx),
+                "thumb_key": t_key or enc_key,
+                "md5": u_md5,
+                "video_md5": v_md5,
+                "encrypted": bool((u_key or enc_key or t_key) or enc_val not in ("", "0")),
+                "width": width,
+                "height": height,
+                "total_size": total_size,
+                "duration": duration,
+                "title": m_title,
+                "local_path": None,
+            }
+            media_items.append(item_entry)
+
             # 微信 4.x 实况照片（LivePhoto）：提取内嵌的实况短视频节点
             live_node = med.find(".//LivePhoto/liveMedia")
             if live_node is None:
@@ -456,6 +474,7 @@ def parse_sns_xml(
                 lu_el = live_node.find("url")
                 lenc_el = live_node.find("enc")
                 if lu_el is not None:
+                    item_entry["has_live_video"] = True
                     lu_url = (lu_el.text or "").strip()
                     lu_tok = lu_el.attrib.get("token") or ""
                     lu_eidx = lu_el.attrib.get("enc_idx") or ""
@@ -473,6 +492,7 @@ def parse_sns_xml(
                     media_items.append(
                         {
                             "id": (live_node.findtext("id") or f"{mid}_live").strip(),
+                            "role": "live_video",
                             "media_type": "video",
                             "is_live_photo": True,
                             "raw_media_type": _int_or_zero(live_node.findtext("type")) or 6,
@@ -493,6 +513,126 @@ def parse_sns_xml(
                             "local_path": None,
                         }
                     )
+
+        # 公众号 mmreadershare 兜底封面图（当 mediaList 为空但 mmreadershare 带封面 URL 时）
+        if is_link_card and not media_items:
+            mmr = co.find("mmreadershare")
+            if mmr is not None:
+                cov_url = (mmr.findtext("cover_pic_image_url") or "").strip()
+                if cov_url:
+                    media_items.append(
+                        {
+                            "id": f"{xml_id}_mmr_cover",
+                            "role": "link_cover",
+                            "media_type": "image",
+                            "raw_media_type": 2,
+                            "url": cov_url,
+                            "full_url": cov_url,
+                            "url_key": 0,
+                            "thumb_url": cov_url,
+                            "full_thumb_url": cov_url,
+                            "thumb_key": 0,
+                            "md5": "",
+                            "video_md5": "",
+                            "encrypted": False,
+                            "width": 0,
+                            "height": 0,
+                            "total_size": 0,
+                            "duration": 0.0,
+                            "title": share_title,
+                            "local_path": None,
+                        }
+                    )
+
+        # 视频号（finderFeed）专属解析：提取作者、描述与明文高清封面（若有 decodeKey 则同时关联视频）
+        if finder_node is not None:
+            f_nick = (finder_node.findtext("nickname") or "").strip()
+            f_desc = (finder_node.findtext("desc") or "").strip()
+            f_obj_id = (finder_node.findtext("objectId") or "").strip()
+            fmed = finder_node.find(".//mediaList/media")
+            f_cover = ""
+            f_thumb = ""
+            f_vid_url = ""
+            f_dkey = 0
+            f_dur = 0.0
+            f_w = 0
+            f_h = 0
+            if fmed is not None:
+                f_cover = ((fmed.findtext("coverUrl") or "").strip()) + ((fmed.findtext("cover_url_token") or "").strip())
+                f_thumb = ((fmed.findtext("thumbUrl") or "").strip()) + ((fmed.findtext("thumb_url_token") or "").strip())
+                f_vid_url = ((fmed.findtext("url") or "").strip()) + ((fmed.findtext("url_token") or "").strip())
+                f_dkey = _int_or_zero(fmed.findtext("decodeKey") or finder_node.findtext("decodeKey"))
+                try:
+                    f_dur = float(fmed.findtext("videoPlayDuration") or 0.0)
+                except ValueError:
+                    f_dur = 0.0
+                try:
+                    f_w = int(float(fmed.findtext("width") or 0))
+                    f_h = int(float(fmed.findtext("height") or 0))
+                except ValueError:
+                    f_w = f_h = 0
+            best_cover = f_cover or f_thumb
+            has_playable_finder_video = bool(f_vid_url and (f_dkey > 0 or "encfilekey=" not in f_vid_url))
+            finder_info = {
+                "object_id": f_obj_id,
+                "nickname": f_nick,
+                "desc": f_desc,
+                "duration": f_dur,
+                "playable_video": has_playable_finder_video,
+            }
+            if not share_title:
+                share_title = f"视频号 · {f_nick}" if f_nick else "视频号动态"
+            if f_desc and not share_desc:
+                share_desc = f_desc
+            if has_playable_finder_video:
+                media_items.append(
+                    {
+                        "id": f_obj_id or f"{xml_id}_finder",
+                        "role": "finder_media",
+                        "media_type": "video",
+                        "raw_media_type": 4,
+                        "url": f_vid_url,
+                        "full_url": f_vid_url,
+                        "url_key": f_dkey,
+                        "thumb_url": best_cover,
+                        "full_thumb_url": best_cover,
+                        "thumb_key": 0,
+                        "md5": "",
+                        "video_md5": "",
+                        "encrypted": bool(f_dkey),
+                        "width": f_w,
+                        "height": f_h,
+                        "total_size": 0,
+                        "duration": f_dur,
+                        "title": f_desc or share_title,
+                        "local_path": None,
+                    }
+                )
+            elif best_cover:
+                media_items.append(
+                    {
+                        "id": f_obj_id or f"{xml_id}_finder_cover",
+                        "role": "finder_cover",
+                        "media_type": "image",
+                        "is_finder_cover": True,
+                        "raw_media_type": 2,
+                        "url": best_cover,
+                        "full_url": best_cover,
+                        "url_key": 0,
+                        "thumb_url": f_thumb or best_cover,
+                        "full_thumb_url": f_thumb or best_cover,
+                        "thumb_key": 0,
+                        "md5": "",
+                        "video_md5": "",
+                        "encrypted": False,
+                        "width": f_w,
+                        "height": f_h,
+                        "total_size": 0,
+                        "duration": f_dur,
+                        "title": f_desc or share_title,
+                        "local_path": None,
+                    }
+                )
 
     if raw_ctype == 1 and not media_items:
         type_code, type_label = "text", "纯文字"
@@ -554,6 +694,8 @@ def parse_sns_xml(
         "content_type": raw_ctype,
         "type": type_code,
         "type_label": type_label,
+        "card_kind": card_kind,
+        "finder": finder_info,
         "title": share_title,
         "desc": share_desc,
         "link_url": share_url,
@@ -594,8 +736,23 @@ def _normalize_image_bytes(data: bytes) -> bytes | None:
     return None
 
 
-def _http_download_cdn(url: str, timeout: float = 12.0) -> bytes | None:
-    """直连优先下载腾讯朋友圈 CDN 资源（避免本地代理拦截国内 qpic.cn），失败再回退系统代理。"""
+_INFLIGHT_GUARD = threading.Lock()
+_INFLIGHT_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _slot_lock(key: str) -> threading.Lock:
+    with _INFLIGHT_GUARD:
+        lk = _INFLIGHT_LOCKS.get(key)
+        if lk is None:
+            if len(_INFLIGHT_LOCKS) > 2048:
+                _INFLIGHT_LOCKS.clear()
+            lk = threading.Lock()
+            _INFLIGHT_LOCKS[key] = lk
+        return lk
+
+
+def _http_download_cdn(url: str, timeout: float = 16.0) -> bytes | None:
+    """直连优先下载腾讯朋友圈 CDN 资源（带瞬时抖动重试），失败再回退系统代理。"""
     if not url or not url.startswith(("http://", "https://")):
         return None
     if os.environ.get("WECHAT_EXPORT_OFFLINE", "").strip() == "1":
@@ -603,26 +760,32 @@ def _http_download_cdn(url: str, timeout: float = 12.0) -> bytes | None:
     headers = {"User-Agent": "MicroMessenger Client"}
     direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     default_opener = urllib.request.build_opener()
-    for opener in (direct_opener, default_opener):
-        try:
-            req = urllib.request.Request(url, headers=headers)
-            with opener.open(req, timeout=timeout) as resp:
-                if resp.status == 200:
-                    data = resp.read()
-                    if data:
-                        return data
-        except urllib.error.HTTPError as he:
-            if he.code in (400, 403, 404):
-                # 确定性 HTTP 拒绝无需切代理重复撞墙
-                return None
-        except Exception:
-            continue
+    for attempt in range(2):
+        for opener in (direct_opener, default_opener):
+            try:
+                req = urllib.request.Request(url, headers=headers)
+                with opener.open(req, timeout=timeout) as resp:
+                    if resp.status == 200:
+                        data = resp.read()
+                        if data:
+                            return data
+            except urllib.error.HTTPError as he:
+                if he.code in (400, 403, 404):
+                    return None
+            except Exception:
+                continue
+        if attempt == 0:
+            time.sleep(0.2)
     return None
 
 
 def _atomic_write_bytes(dst: Path, data: bytes) -> Path:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(dst.parent), prefix=f".{dst.name}.", suffix=".tmp")
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(dst.parent),
+        prefix=f".{dst.name}.{threading.get_ident()}.",
+        suffix=".tmp",
+    )
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
@@ -630,6 +793,8 @@ def _atomic_write_bytes(dst: Path, data: bytes) -> Path:
     except OSError:
         with contextlib.suppress(OSError):
             os.unlink(tmp_name)
+        if dst.is_file() and dst.stat().st_size > 0:
+            return dst
         raise
     return dst
 
@@ -644,99 +809,111 @@ def resolve_or_fetch_sns_media(
     allow_network: bool = True,
     image_key: bytes | None = None,
     xor_key: int | None = None,
-    timeout: float = 15.0,
+    timeout: float = 18.0,
 ) -> Path | None:
-    """获取某项朋友圈媒体的本地明文文件（本地缓存优先，未命中则按需联网拉取并 ISAAC64 解密落盘）。
-
-    - kind="thumb": 获取图片缩略图或视频封面图（JPEG/PNG/WEBP），供 GUI 时间线流极速渲染或 HTML video poster 使用；
-    - kind="full":  获取高清原图或完整 MP4 视频，供点击查看原图或 HTML 画册导出使用。
-    """
+    """获取某项朋友圈媒体的本地明文文件（Single-Flight 并发合并 + 严格隔离原图 img_ 与缩略图 thm_）。"""
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     mid_raw = str(med.get("id") or idx)
     stable_id = hashlib.md5(f"{feed_id}:{idx}:{mid_raw}".encode("utf-8")).hexdigest()[:20]
     is_video = med.get("media_type") == "video"
 
-    # 1. 检查持久化 .snscache 是否已有解密完成的明文产物
-    if is_video and kind == "full":
-        cached_mp4 = cache_dir / f"vid_{stable_id}.mp4"
-        if cached_mp4.is_file() and cached_mp4.stat().st_size > 0:
-            return cached_mp4
-    else:
-        prefix = "thm" if kind == "thumb" else "img"
-        for ext in (".jpg", ".png", ".webp", ".gif", ".bmp"):
-            cand = cache_dir / f"{prefix}_{stable_id}{ext}"
-            if cand.is_file() and cand.stat().st_size > 0:
-                return cand
-        if kind == "thumb":
-            # 若原图已缓存，直接复用原图作缩略图，无需再联网下缩略图
-            for ext in (".jpg", ".png", ".webp", ".gif", ".bmp"):
-                full_cand = cache_dir / f"img_{stable_id}{ext}"
-                if full_cand.is_file() and full_cand.stat().st_size > 0:
-                    return full_cand
+    # Single-Flight 锁：预览线程与用户点击打开线程针对同一资源不重复发 HTTP、不争抢同一文件
+    with _slot_lock(f"{cache_dir}:{stable_id}:{kind}"):
+        # 1. 检查持久化 .snscache 是否已有解密完成的明文产物
+        if is_video and kind == "full":
+            cached_mp4 = cache_dir / f"vid_{stable_id}.mp4"
+            if cached_mp4.is_file() and cached_mp4.stat().st_size > 0:
+                return cached_mp4
+        else:
+            if kind == "thumb":
+                # 缩略图请求：若本地已有高清原图 img_ 则优先直接用高清图，否则查 thm_
+                for pfx in ("img", "thm"):
+                    for ext in (".jpg", ".png", ".webp", ".gif", ".bmp"):
+                        cand = cache_dir / f"{pfx}_{stable_id}{ext}"
+                        if cand.is_file() and cand.stat().st_size > 0:
+                            return cand
+            else:
+                # 高清原图请求（kind="full"）：只接受高清 img_ 缓存，绝不返回模糊的 150px thm_ 缩略图！
+                for ext in (".jpg", ".png", ".webp", ".gif", ".bmp"):
+                    cand = cache_dir / f"img_{stable_id}{ext}"
+                    if cand.is_file() and cand.stat().st_size > 0:
+                        return cand
 
-    # 2. 检查微信本地目录缓存 (local_path)
-    lp_str = med.get("local_path")
-    if lp_str:
-        lp = Path(lp_str)
-        if lp.is_file():
-            if is_video and kind == "full":
-                return lp
-            if not is_video:
-                from wxwatch.imagedat import decode_dat
+        # 2. 检查微信本地目录缓存 (local_path)
+        lp_str = med.get("local_path")
+        if lp_str:
+            lp = Path(lp_str)
+            if lp.is_file():
+                if is_video and kind == "full":
+                    return lp
+                if not is_video:
+                    from wxwatch.imagedat import decode_dat
 
-                decoded = decode_dat(lp, image_key, xor_key)
-                if decoded:
-                    ext = _detect_img_ext(decoded)
-                    dst = cache_dir / f"img_{stable_id}{ext}"
-                    return _atomic_write_bytes(dst, decoded)
+                    decoded = decode_dat(lp, image_key, xor_key)
+                    if decoded:
+                        ext = _detect_img_ext(decoded)
+                        dst = cache_dir / f"img_{stable_id}{ext}"
+                        return _atomic_write_bytes(dst, decoded)
 
-    # 3. 联网从腾讯朋友圈 CDN 拉取并执行 ISAAC64 解密
-    if not allow_network or os.environ.get("WECHAT_EXPORT_OFFLINE", "").strip() == "1":
-        return None
-
-    if is_video and kind == "full":
-        v_url = med.get("full_url") or med.get("url") or ""
-        v_key = int(med.get("url_key") or 0)
-        raw = _http_download_cdn(v_url, timeout=max(timeout, 25.0))
-        if not raw:
+        # 3. 联网从腾讯朋友圈 CDN 拉取并执行 ISAAC64 解密
+        if not allow_network or os.environ.get("WECHAT_EXPORT_OFFLINE", "").strip() == "1":
             return None
-        dec_vid = isaac64_decrypt_media(raw, v_key, is_video=True)
-        if len(dec_vid) >= 12 and dec_vid[4:8] == b"ftyp":
-            return _atomic_write_bytes(cache_dir / f"vid_{stable_id}.mp4", dec_vid)
+
+        if is_video and kind == "full":
+            v_url = med.get("full_url") or med.get("url") or ""
+            v_key = int(med.get("url_key") or 0)
+            raw = _http_download_cdn(v_url, timeout=max(timeout, 28.0))
+            if not raw:
+                return None
+            dec_vid = isaac64_decrypt_media(raw, v_key, is_video=True)
+            if len(dec_vid) >= 12 and dec_vid[4:8] == b"ftyp":
+                return _atomic_write_bytes(cache_dir / f"vid_{stable_id}.mp4", dec_vid)
+            return None
+
+        t_url = med.get("full_thumb_url") or med.get("thumb_url") or ""
+        t_key = int(med.get("thumb_key") or 0)
+        f_url = med.get("full_url") or med.get("url") or ""
+        f_key = int(med.get("url_key") or 0)
+
+        if is_video or kind == "thumb":
+            # 视频封面或界面快速预览缩略图
+            attempts = []
+            if t_url:
+                attempts.append(("thm", t_url, t_key))
+            if not is_video and f_url and f_url != t_url:
+                attempts.append(("img", f_url, f_key))
+            for tag_prefix, target_url, seed_key in attempts:
+                raw = _http_download_cdn(target_url, timeout=timeout)
+                if not raw:
+                    continue
+                dec = isaac64_decrypt_media(raw, seed_key, is_video=False)
+                img_bytes = _normalize_image_bytes(dec)
+                if img_bytes:
+                    ext = _detect_img_ext(img_bytes)
+                    return _atomic_write_bytes(cache_dir / f"{tag_prefix}_{stable_id}{ext}", img_bytes)
+            return None
+
+        # kind == "full" 且为图片：严格拉取高清原图 f_url！
+        primary_url = f_url or t_url
+        primary_key = f_key if f_url else t_key
+        raw = _http_download_cdn(primary_url, timeout=max(timeout, 22.0))
+        if raw:
+            dec = isaac64_decrypt_media(raw, primary_key, is_video=False)
+            img_bytes = _normalize_image_bytes(dec)
+            if img_bytes:
+                ext = _detect_img_ext(img_bytes)
+                return _atomic_write_bytes(cache_dir / f"img_{stable_id}{ext}", img_bytes)
+            # 仅当原图确认为 wxgf (HEVC) 且本机未安装 ffmpeg 无法转码时，才允许退回 JPEG 缩略图
+            if dec.startswith(b"wxgf") and t_url and t_url != primary_url:
+                raw_t = _http_download_cdn(t_url, timeout=timeout)
+                if raw_t:
+                    dec_t = isaac64_decrypt_media(raw_t, t_key, is_video=False)
+                    img_t = _normalize_image_bytes(dec_t)
+                    if img_t:
+                        ext = _detect_img_ext(img_t)
+                        return _atomic_write_bytes(cache_dir / f"thm_{stable_id}{ext}", img_t)
         return None
-
-    # 图片或视频封面图：按 kind 构造下载尝试队列（高清 wxgf 无 ffmpeg 时自动回退 JPEG 缩略图）
-    attempts: list[tuple[str, str, int]] = []
-    t_url = med.get("full_thumb_url") or med.get("thumb_url") or ""
-    t_key = int(med.get("thumb_key") or 0)
-    f_url = med.get("full_url") or med.get("url") or ""
-    f_key = int(med.get("url_key") or 0)
-
-    if is_video:
-        if t_url:
-            attempts.append(("thm", t_url, t_key))
-    elif kind == "thumb":
-        if t_url:
-            attempts.append(("thm", t_url, t_key))
-        if f_url and f_url != t_url:
-            attempts.append(("img", f_url, f_key))
-    else:
-        if f_url:
-            attempts.append(("img", f_url, f_key))
-        if t_url and t_url != f_url:
-            attempts.append(("thm", t_url, t_key))
-
-    for tag_prefix, target_url, seed_key in attempts:
-        raw = _http_download_cdn(target_url, timeout=timeout)
-        if not raw:
-            continue
-        dec = isaac64_decrypt_media(raw, seed_key, is_video=False)
-        img_bytes = _normalize_image_bytes(dec)
-        if img_bytes:
-            ext = _detect_img_ext(img_bytes)
-            return _atomic_write_bytes(cache_dir / f"{tag_prefix}_{stable_id}{ext}", img_bytes)
-    return None
 
 
 class SnsCacheLocator:
@@ -1266,11 +1443,13 @@ def export_moments_to_dir(
             f"时间范围：{time_label}    筛选用户：{user_label}    共 {len(items)} 条动态",
             "",
         ]
+        from wxwatch.emoji import replace_wechat_text_emojis
+
         for idx, it in enumerate(items, 1):
             header = f"[{idx}] {it.get('display_name') or it.get('username')}  ({it.get('time')})  [{it.get('type_label')}]"
             lines.append(header)
             if it.get("content"):
-                lines.append(it["content"])
+                lines.append(replace_wechat_text_emojis(it["content"]))
             if it.get("title"):
                 link_part = f" -> {it['link_url']}" if it.get("link_url") else ""
                 lines.append(f"  [分享] {it['title']}{link_part}")
@@ -1284,7 +1463,7 @@ def export_moments_to_dir(
                 lines.append(f"  ❤️ {like_names}")
             for cm in it.get("comments") or []:
                 reply_str = f" 回复 {cm['reply_to_name']}" if cm.get("reply_to_name") else ""
-                lines.append(f"  💬 {cm.get('display_name')}{reply_str}: {cm.get('content')}")
+                lines.append(f"  💬 {cm.get('display_name')}{reply_str}: {replace_wechat_text_emojis(cm.get('content') or '')}")
             lines.append("-" * 60)
         out_file.write_text("\n".join(lines), encoding="utf-8")
     else:
@@ -1322,6 +1501,8 @@ def _write_moments_html(
     user_label: str,
     media_count: int,
 ) -> None:
+    from wxwatch.emoji import render_wechat_text_html
+
     parts = [
         "<!doctype html><html lang='zh-CN'><meta charset='utf-8'>",
         "<meta name='referrer' content='no-referrer'>",
@@ -1341,19 +1522,38 @@ def _write_moments_html(
         ".author{color:#576b95;font-weight:700;font-size:15.5px;line-height:1.35}"
         ".badge{display:inline-block;background:#f1f5f9;color:#64748b;border-radius:5px;padding:1px 6px;"
         "font-size:11px;font-weight:500;margin-left:8px;vertical-align:middle}"
-        ".body{font-size:15px;line-height:1.65;white-space:pre-wrap;word-break:break-word;margin:6px 0 9px;color:#191919}"
+        ".body{font-size:15px;line-height:1.65;word-break:break-word;margin:6px 0 9px;color:#191919}"
         ".grid{display:grid;grid-template-columns:repeat(3,116px);gap:5px;margin:8px 0}"
         ".grid.four{grid-template-columns:repeat(2,116px)}"
         ".grid.single{grid-template-columns:minmax(0,260px)}"
-        ".grid img{width:116px;height:116px;object-fit:cover;border-radius:4px;background:#f3f4f6;display:block}"
-        ".grid.single img{width:auto;height:auto;max-width:260px;max-height:280px;border-radius:6px}"
-        "video{max-width:300px;max-height:340px;border-radius:8px;background:#000;display:block;margin:8px 0}"
+        ".cell{position:relative;width:116px;height:116px;overflow:hidden;border-radius:4px;background:#f3f4f6}"
+        ".grid.single .cell{width:auto;height:auto;max-width:260px;max-height:280px;border-radius:6px;background:transparent}"
+        ".cell img{width:116px;height:116px;object-fit:cover;display:block}"
+        ".grid.single .cell img{width:auto;height:auto;max-width:260px;max-height:280px;border-radius:6px}"
+        ".live-wrap video{display:none;width:100%;height:100%;object-fit:cover;border-radius:inherit}"
+        ".live-wrap.playing img{display:none}.live-wrap.playing video{display:block}"
+        ".live-pill{position:absolute;top:6px;left:6px;background:rgba(0,0,0,.62);color:#fff;font-size:10px;"
+        "font-weight:700;padding:2px 7px;border-radius:10px;cursor:pointer;z-index:2;letter-spacing:.4px}"
+        "video.standalone{max-width:300px;max-height:340px;border-radius:8px;background:#000;display:block;margin:8px 0}"
         ".mplaceholder{background:#f8fafc;border:1px dashed #cbd5e1;border-radius:6px;padding:14px 10px;"
         "color:#94a3b8;font-size:12px;text-align:center;width:116px;height:116px;display:flex;align-items:center;justify-content:center}"
-        ".share{background:#f7f7f7;border-radius:6px;padding:10px 13px;margin:8px 0;max-width:460px}"
-        ".share a{color:#191919;text-decoration:none;font-weight:600;font-size:13.5px;display:block}"
-        ".share a:hover{color:#07c160}"
-        ".share .sdesc{color:#737373;font-size:12px;margin-top:4px}"
+        ".link-card{display:flex;align-items:center;gap:11px;background:#f7f7f7;padding:8px 11px;border-radius:5px;"
+        "margin:8px 0;max-width:460px;text-decoration:none;color:#191919;transition:background .15s}"
+        ".link-card:hover{background:#efefef}"
+        ".link-card .lthumb{width:46px;height:46px;border-radius:4px;object-fit:cover;flex-shrink:0;background:#e2e8f0}"
+        ".link-card .licon{width:46px;height:46px;border-radius:4px;background:#e2e8f0;color:#64748b;display:flex;"
+        "align-items:center;justify-content:center;font-size:20px;flex-shrink:0}"
+        ".link-card .ltxt{flex:1;min-width:0}"
+        ".link-card .ltitle{font-size:13.5px;font-weight:500;line-height:1.4;color:#191919;"
+        "display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}"
+        ".link-card .ldesc{color:#888;font-size:11.5px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"
+        ".finder-card{position:relative;width:210px;border-radius:8px;overflow:hidden;background:#1e293b;margin:8px 0}"
+        ".finder-card img{width:100%;max-height:280px;object-fit:cover;display:block}"
+        ".finder-card .fbar{position:absolute;left:0;right:0;bottom:0;padding:22px 10px 8px;"
+        "background:linear-gradient(transparent,rgba(0,0,0,.78));color:#fff}"
+        ".finder-card .ftag{font-size:11.5px;font-weight:600;color:#fb923c}"
+        ".finder-card .fdesc{font-size:11.5px;color:rgba(255,255,255,.9);margin-top:2px;"
+        "white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"
         ".foot{display:flex;flex-wrap:wrap;gap:10px;align-items:center;color:#999;font-size:12px;margin-top:8px}"
         ".loc{color:#576b95;font-size:12px}"
         ".social{background:#f7f7f7;border-radius:5px;padding:7px 11px;margin-top:9px;font-size:13px;line-height:1.6}"
@@ -1361,6 +1561,9 @@ def _write_moments_html(
         ".likes.with-cm{border-bottom:1px solid #ebebeb;margin-bottom:4px}"
         ".cm{margin-top:2px;color:#191919}.cm .who{color:#576b95;font-weight:600}"
         "</style>",
+        "<script>function toggleLive(el){var w=el.parentElement,v=w.querySelector('video');if(!v)return;"
+        "if(w.classList.contains('playing')){v.pause();w.classList.remove('playing');}"
+        "else{w.classList.add('playing');v.currentTime=0;v.play();v.onended=function(){w.classList.remove('playing');};}}</script>",
         "<div class='cover'>",
         f"<h1>{html.escape(title)}</h1>",
         f"<div class='sub'>时间范围：{html.escape(time_label)} · 用户：{html.escape(user_label)} · "
@@ -1375,54 +1578,105 @@ def _write_moments_html(
         av_bg = _avatar_color_css(str(it.get("username") or raw_name))
         t_str = html.escape(str(it.get("time") or ""))
         t_label = str(it.get("type_label") or "")
-        badge_html = f"<span class='badge'>{html.escape(t_label)}</span>" if t_label and t_label not in ("图文", "纯文字") else ""
-        body_html = f"<div class='body'>{html.escape(it['content'])}</div>" if it.get("content") else ""
+        badge_html = (
+            f"<span class='badge'>{html.escape(t_label)}</span>"
+            if t_label and t_label not in ("图文", "纯文字", "链接分享")
+            else ""
+        )
+        body_html = (
+            f"<div class='body'>{render_wechat_text_html(it['content'])}</div>"
+            if it.get("content")
+            else ""
+        )
 
-        media_list = it.get("media") or []
+        card_kind = it.get("card_kind") or "timeline_media"
+        media_list = list(it.get("media") or [])
         media_html = ""
-        if media_list:
-            # 实况照片既有静态图也有短视频：HTML 中同时展示高清静态图与可播放实况视频
-            images = [m for m in media_list if m.get("media_type") != "video"]
-            videos = [m for m in media_list if m.get("media_type") == "video"]
-            if images:
-                if len(images) == 1:
-                    gcls = "grid single"
-                elif len(images) == 4:
-                    gcls = "grid four"
+        share_html = ""
+
+        if card_kind == "link_card":
+            # 原版微信左缩略图 + 右标题摘要一体式公众号/网页分享卡片
+            cover_rel = next((m.get("exported_rel") for m in media_list if m.get("exported_rel")), None)
+            if cover_rel:
+                chref = html.escape(quote(cover_rel, safe="/"), quote=True)
+                thumb_part = f"<img class='lthumb' src='{chref}' loading='lazy'>"
+            else:
+                thumb_part = "<div class='licon'>🔗</div>"
+            stitle = render_wechat_text_html(it.get("title") or it.get("link_url") or "分享链接", preserve_newlines=False)
+            sdesc = f"<div class='ldesc'>{html.escape(it['desc'])}</div>" if it.get("desc") else ""
+            txt_part = f"<div class='ltxt'><div class='ltitle'>{stitle}</div>{sdesc}</div>"
+            if it.get("link_url"):
+                lurl = html.escape(it["link_url"], quote=True)
+                share_html = f"<a class='link-card' href='{lurl}' target='_blank' rel='noreferrer'>{thumb_part}{txt_part}</a>"
+            else:
+                share_html = f"<div class='link-card'>{thumb_part}{txt_part}</div>"
+        elif card_kind == "finder_card":
+            # 视频号专属卡片
+            finfo = it.get("finder") or {}
+            fnick = finfo.get("nickname") or it.get("title") or "视频号"
+            fdesc = finfo.get("desc") or it.get("desc") or ""
+            vid_m = next((m for m in media_list if m.get("media_type") == "video" and m.get("exported_rel")), None)
+            cov_m = next((m for m in media_list if m.get("exported_rel")), None)
+            if vid_m:
+                vhref = html.escape(quote(vid_m["exported_rel"], safe="/"), quote=True)
+                phref = vid_m.get("exported_poster_rel")
+                pattr = f" poster='{html.escape(quote(phref, safe='/'), quote=True)}'" if phref else ""
+                media_html = f"<video class='standalone' controls preload='metadata'{pattr} src='{vhref}'></video>"
+            elif cov_m:
+                chref = html.escape(quote(cov_m["exported_rel"], safe="/"), quote=True)
+                d_html = f"<div class='fdesc'>{render_wechat_text_html(fdesc, preserve_newlines=False)}</div>" if fdesc else ""
+                media_html = (
+                    f"<div class='finder-card'><a href='{chref}' target='_blank'><img src='{chref}' loading='lazy'></a>"
+                    f"<div class='fbar'><div class='ftag'>视频号 · {html.escape(fnick)}</div>{d_html}</div></div>"
+                )
+        else:
+            # 普通图文 / 实况照片（合并 LIVE 原位切换）/ 短视频
+            live_map: dict[int, dict] = {}
+            display_imgs: list[tuple[int, dict]] = []
+            standalone_videos: list[dict] = []
+            for idx_m, m in enumerate(media_list):
+                if m.get("is_live_photo") and display_imgs:
+                    live_map[display_imgs[-1][0]] = m
+                elif m.get("media_type") == "video":
+                    standalone_videos.append(m)
                 else:
-                    gcls = "grid"
+                    display_imgs.append((idx_m, m))
+
+            if display_imgs:
+                gcls = "grid single" if len(display_imgs) == 1 else ("grid four" if len(display_imgs) == 4 else "grid")
                 cells: list[str] = []
-                for im in images:
+                for orig_i, im in display_imgs:
                     rel = im.get("exported_rel")
-                    if rel:
-                        href = html.escape(quote(rel, safe="/"), quote=True)
-                        cells.append(f"<a href='{href}' target='_blank'><img src='{href}' loading='lazy'></a>")
+                    lv = live_map.get(orig_i)
+                    lv_rel = lv.get("exported_rel") if lv else None
+                    if rel and lv_rel:
+                        ihref = html.escape(quote(rel, safe="/"), quote=True)
+                        vhref = html.escape(quote(lv_rel, safe="/"), quote=True)
+                        cells.append(
+                            f"<div class='cell live-wrap'>"
+                            f"<span class='live-pill' onclick='toggleLive(this)' title='点击播放实况动态'>● LIVE</span>"
+                            f"<a href='{ihref}' target='_blank'><img src='{ihref}' loading='lazy'></a>"
+                            f"<video playsinline controls src='{vhref}'></video></div>"
+                        )
+                    elif rel:
+                        ihref = html.escape(quote(rel, safe="/"), quote=True)
+                        cells.append(f"<div class='cell'><a href='{ihref}' target='_blank'><img src='{ihref}' loading='lazy'></a></div>")
                     else:
                         cells.append("<div class='mplaceholder'>图片已过期</div>")
                 media_html += f"<div class='{gcls}'>{''.join(cells)}</div>"
-            for vm in videos:
+
+            for vm in standalone_videos:
                 rel = vm.get("exported_rel")
                 poster = vm.get("exported_poster_rel")
                 poster_attr = f" poster='{html.escape(quote(poster, safe='/'), quote=True)}'" if poster else ""
                 if rel:
                     href = html.escape(quote(rel, safe="/"), quote=True)
-                    media_html += f"<video controls preload='metadata'{poster_attr} src='{href}'></video>"
-                elif not vm.get("is_live_photo"):
-                    if poster:
-                        href = html.escape(quote(poster, safe="/"), quote=True)
-                        media_html += f"<div class='grid single'><img src='{href}' loading='lazy'></div>"
-                    else:
-                        media_html += "<div class='mplaceholder' style='width:200px;height:90px'>🎬 视频已过期或不可访问</div>"
-
-        share_html = ""
-        if it.get("title") or it.get("link_url"):
-            stitle = html.escape(it.get("title") or it.get("link_url") or "分享内容")
-            sdesc = f"<div class='sdesc'>{html.escape(it['desc'])}</div>" if it.get("desc") else ""
-            if it.get("link_url"):
-                lurl = html.escape(it["link_url"], quote=True)
-                share_html = f"<div class='share'><a href='{lurl}' target='_blank' rel='noreferrer'>🔗 {stitle}</a>{sdesc}</div>"
-            else:
-                share_html = f"<div class='share'><div>🔗 <b>{stitle}</b></div>{sdesc}</div>"
+                    media_html += f"<video class='standalone' controls preload='metadata'{poster_attr} src='{href}'></video>"
+                elif poster:
+                    href = html.escape(quote(poster, safe="/"), quote=True)
+                    media_html += f"<div class='grid single'><div class='cell'><img src='{href}' loading='lazy'></div></div>"
+                else:
+                    media_html += "<div class='mplaceholder' style='width:200px;height:90px'>🎬 视频已过期</div>"
 
         foot_bits = []
         if it.get("location"):
@@ -1445,7 +1699,8 @@ def _write_moments_html(
                 c_head = f"<span class='who'>{c_who}</span> 回复 <span class='who'>{html.escape(cm['reply_to_name'])}</span>"
             else:
                 c_head = f"<span class='who'>{c_who}</span>"
-            social_parts.append(f"<div class='cm'>{c_head}：{html.escape(cm.get('content') or '')}</div>")
+            cm_body = render_wechat_text_html(cm.get("content") or "", preserve_newlines=False)
+            social_parts.append(f"<div class='cm'>{c_head}：{cm_body}</div>")
         social_html = f"<div class='social'>{''.join(social_parts)}</div>" if social_parts else ""
 
         parts.append(

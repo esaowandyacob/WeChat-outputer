@@ -470,3 +470,214 @@ def emoji_label(msg: Mapping[str, Any]) -> str:
     if pkg:
         return f"[表情: {pkg}]"
     return "[表情]"
+
+
+# ---------- 微信内置文本表情（[烟花] / [旺柴] / [微笑] 等）高清渲染与跨端回退 ----------
+
+_CLASSIC_WECHAT_EXPRESSIONS: tuple[tuple[str, str, str], ...] = (
+    ("[微笑]", "[Smile]", "🙂"), ("[撇嘴]", "[Grimace]", "😒"), ("[色]", "[Drool]", "😍"),
+    ("[发呆]", "[Scowl]", "😐"), ("[得意]", "[CoolGuy]", "😎"), ("[流泪]", "[Sob]", "😢"),
+    ("[害羞]", "[Shy]", "😊"), ("[闭嘴]", "[Silent]", "🤐"), ("[睡]", "[Sleep]", "😴"),
+    ("[大哭]", "[Cry]", "😭"), ("[尴尬]", "[Awkward]", "😅"), ("[发怒]", "[Angry]", "😡"),
+    ("[调皮]", "[Tongue]", "😜"), ("[呲牙]", "[Grin]", "😁"), ("[惊讶]", "[Surprise]", "😮"),
+    ("[难过]", "[Frown]", "☹️"), ("[酷]", "[Cool]", "😎"), ("[冷汗]", "[ColdSweat]", "😓"),
+    ("[抓狂]", "[Scream]", "😫"), ("[吐]", "[Puke]", "🤮"), ("[偷笑]", "[Chuckle]", "🤭"),
+    ("[愉快]", "[Joyful]", "😄"), ("[白眼]", "[Slight]", "🙄"), ("[傲慢]", "[Smug]", "😏"),
+    ("[饥饿]", "[Hungry]", "🤤"), ("[困]", "[Drowsy]", "😪"), ("[惊恐]", "[Panic]", "😨"),
+    ("[流汗]", "[Sweat]", "😓"), ("[憨笑]", "[Laugh]", "😄"), ("[悠闲]", "[Commando]", "😌"),
+    ("[奋斗]", "[Determined]", "💪"), ("[咒骂]", "[Scold]", "🤬"), ("[疑问]", "[Shocked]", "❓"),
+    ("[嘘]", "[Shhh]", "🤫"), ("[晕]", "[Dizzy]", "😵"), ("[疯了]", "[Tormented]", "🤯"),
+    ("[衰]", "[Toasted]", "😩"), ("[骷髅]", "[Skull]", "💀"), ("[敲打]", "[Hammer]", "🔨"),
+    ("[再见]", "[Wave]", "👋"), ("[擦汗]", "[Speechless]", "💦"), ("[抠鼻]", "[NosePick]", "🤏"),
+    ("[鼓掌]", "[Clap]", "👏"), ("[糗大了]", "[Shame]", "🙈"), ("[坏笑]", "[Trick]", "😏"),
+    ("[左哼哼]", "[Bah!L]", "😤"), ("[右哼哼]", "[Bah!R]", "😤"), ("[哈欠]", "[Yawn]", "🥱"),
+    ("[鄙视]", "[Pooh-pooh]", "😒"), ("[委屈]", "[Shrunken]", "🥺"), ("[快哭了]", "[TearingUp]", "😥"),
+    ("[阴险]", "[Sly]", "😏"), ("[亲亲]", "[Kiss]", "😘"), ("[吓]", "[Wrath]", "😱"),
+    ("[可怜]", "[Whimper]", "🥺"), ("[菜刀]", "[Cleaver]", "🔪"), ("[西瓜]", "[Watermelon]", "🍉"),
+    ("[啤酒]", "[Beer]", "🍺"), ("[篮球]", "[Basketball]", "🏀"), ("[乒乓]", "[PingPong]", "🏓"),
+    ("[咖啡]", "[Coffee]", "☕"), ("[饭]", "[Rice]", "🍚"), ("[猪头]", "[Pig]", "🐷"),
+    ("[玫瑰]", "[Rose]", "🌹"), ("[凋谢]", "[Wilt]", "🥀"), ("[嘴唇]", "[Lips]", "💋"),
+    ("[爱心]", "[Heart]", "❤️"), ("[心碎]", "[BrokenHeart]", "💔"), ("[蛋糕]", "[Cake]", "🎂"),
+    ("[闪电]", "[Lightning]", "⚡"), ("[炸弹]", "[Bomb]", "💣"), ("[刀]", "[Dagger]", "🗡️"),
+    ("[足球]", "[Soccer]", "⚽"), ("[瓢虫]", "[Ladybug]", "🐞"), ("[便便]", "[Poop]", "💩"),
+    ("[月亮]", "[Moon]", "🌙"), ("[太阳]", "[Sun]", "☀️"), ("[礼物]", "[Gift]", "🎁"),
+    ("[拥抱]", "[Hug]", "🤗"), ("[强]", "[ThumbsUp]", "👍"), ("[弱]", "[ThumbsDown]", "👎"),
+    ("[握手]", "[Shake]", "🤝"), ("[胜利]", "[Peace]", "✌️"), ("[抱拳]", "[Fight]", "🙏"),
+    ("[勾引]", "[Beckon]", "🫴"), ("[拳头]", "[Fist]", "✊"), ("[差劲]", "[Pinky]", "👎"),
+    ("[爱你]", "[RockOn]", "🤟"), ("[NO]", "[Nuh-uh]", "🙅"), ("[OK]", "[OK]", "👌"),
+    ("[爱情]", "[InLove]", "💑"), ("[飞吻]", "[Blowkiss]", "😘"), ("[跳跳]", "[Waddle]", "🕺"),
+    ("[发抖]", "[Tremble]", "🥶"), ("[怄火]", "[Aaagh!]", "😡"), ("[转圈]", "[Twirl]", "💃"),
+    ("[磕头]", "[Kotow]", "🙇"), ("[回头]", "[Dramatic]", "👀"), ("[跳绳]", "[JumpRope]", "🪢"),
+    ("[投降]", "[Surrender]", "🙌"), ("[激动]", "[Hooray]", "🤩"), ("[乱舞]", "[HipHop]", "💃"),
+    ("[献吻]", "[Smooch]", "😚"), ("[左太极]", "[TaiChiL]", "☯️"), ("[右太极]", "[TaiChiR]", "☯️"),
+)
+
+_NEW_WECHAT_EMOJI_UNICODE: dict[str, str] = {
+    "[奸笑]": "😏", "[Smirk]": "😏", "[嘿哈]": "🤣", "[Hey]": "🤣",
+    "[捂脸]": "🤦", "[Facepalm]": "🤦", "[机智]": "🧐", "[Smart]": "🧐",
+    "[茶]": "🍵", "[Tea]": "🍵", "[红包]": "🧧", "[Packet]": "🧧",
+    "[蜡烛]": "🕯️", "[Candle]": "🕯️", "[耶]": "✌️", "[Yeah!]": "✌️",
+    "[皱眉]": "😟", "[Concerned]": "😟", "[囧]": "😳", "[Blush]": "😳",
+    "[抱拳]": "🙏", "[Salute]": "🙏", "[鸡]": "🐥", "[Chick]": "🐥",
+    "[福]": "🧧", "[Blessing]": "🧧", "[再见]": "👋", "[Bye]": "👋",
+    "[發]": "🀄", "[Rich]": "🀄", "[小狗]": "🐶", "[Pup]": "🐶",
+    "[吃瓜]": "🍉", "[Onlooker]": "🍉", "[加油]": "💪", "[GoForIt]": "💪",
+    "[汗]": "😓", "[Sweats]": "😓", "[天啊]": "😱", "[OMG]": "😱",
+    "[Emm]": "🤔", "[社会社会]": "😎", "[Respect]": "😎",
+    "[旺柴]": "🐕", "[Doge]": "🐕", "[好的]": "👌", "[NoProb]": "👌",
+    "[打脸]": "🤦", "[MyBad]": "🤦", "[哇]": "🤩", "[Wow]": "🤩",
+    "[加油加油]": "💪", "[KeepFighting]": "💪", "[翻白眼]": "🙄", "[Boring]": "🙄",
+    "[666]": "🤙", "[Awesome]": "🤙", "[让我看看]": "🫣", "[LetMeSee]": "🫣",
+    "[叹气]": "😮‍💨", "[Sigh]": "😮‍💨", "[苦涩]": "🥲", "[Hurt]": "🥲",
+    "[裂开]": "🫠", "[Broken]": "🫠", "[脸红]": "☺️", "[Flushed]": "☺️",
+    "[笑脸]": "😊", "[Happy]": "😊", "[破涕为笑]": "😂", "[Lol]": "😂",
+    "[烟花]": "🎆", "[Fireworks]": "🎆", "[礼物]": "🎁", "[Gift]": "🎁",
+    "[庆祝]": "🎉", "[Party]": "🎉", "[恐惧]": "😨", "[Terror]": "😨",
+    "[无语]": "😑", "[Duh]": "😑", "[失望]": "😞", "[Let Down]": "😞",
+    "[生病]": "😷", "[Sick]": "😷", "[合十]": "🙏", "[Worship]": "🙏",
+    "[爆竹]": "🧨", "[Firecracker]": "🧨", "[比心]": "🫰", "[微笑脸]": "🙂",
+}
+
+_TEXT_EMOJI_TOKEN_RE = re.compile(r"(\[[^\[\]\n]{1,12}\])")
+_WECHAT_TEXT_UNICODE_MAP: dict[str, str] = {}
+for _cn, _en, _uni in _CLASSIC_WECHAT_EXPRESSIONS:
+    _WECHAT_TEXT_UNICODE_MAP[_cn] = _uni
+    _WECHAT_TEXT_UNICODE_MAP[_en] = _uni
+_WECHAT_TEXT_UNICODE_MAP.update(_NEW_WECHAT_EMOJI_UNICODE)
+
+_RCC_LOADED = False
+_RCC_DATA_URI_MAP: dict[str, str] = {}
+
+
+def _candidate_wechat_rcc_paths() -> list[Path]:
+    paths: list[Path] = [
+        Path("/Applications/WeChat.app/Contents/Resources/emoji.rcc"),
+        Path.home() / "Applications/WeChat.app/Contents/Resources/emoji.rcc",
+    ]
+    for env_key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        base = os.environ.get(env_key, "").strip()
+        if not base:
+            continue
+        bp = Path(base)
+        for sub in ("Tencent/Weixin", "Tencent/WeChat"):
+            root = bp / sub
+            if root.is_dir():
+                paths.append(root / "emoji.rcc")
+                try:
+                    for child in sorted(root.iterdir(), reverse=True):
+                        if child.is_dir():
+                            paths.append(child / "emoji.rcc")
+                            paths.append(child / "resources/emoji.rcc")
+                except OSError:
+                    pass
+    return paths
+
+
+def _ensure_wechat_emoji_rcc() -> dict[str, str]:
+    """惰性加载本机微信客户端的 emoji.rcc 原版高清 PNG（转 data URI 供 Qt RichText 与离线 HTML 复用）。"""
+    global _RCC_LOADED
+    if _RCC_LOADED:
+        return _RCC_DATA_URI_MAP
+    _RCC_LOADED = True
+    try:
+        import base64 as _b64
+        from PySide6.QtCore import QFile, QIODevice, QResource
+    except Exception:
+        return _RCC_DATA_URI_MAP
+
+    registered = False
+    for rcc in _candidate_wechat_rcc_paths():
+        if rcc.is_file():
+            try:
+                if QResource.registerResource(str(rcc), "/wxemoji"):
+                    registered = True
+                    break
+            except Exception:
+                continue
+    if not registered:
+        return _RCC_DATA_URI_MAP
+
+    def _read_rcc_bytes(res_path: str) -> bytes | None:
+        qf = QFile(res_path)
+        if not qf.open(QIODevice.OpenModeFlag.ReadOnly):
+            return None
+        try:
+            return bytes(qf.readAll())
+        finally:
+            qf.close()
+
+    file_to_uri: dict[str, str] = {}
+
+    def _uri_for(fname: str) -> str | None:
+        if fname in file_to_uri:
+            return file_to_uri[fname]
+        raw = _read_rcc_bytes(f":/wxemoji/emoji/{fname}")
+        if not raw or not raw.startswith(b"\x89PNG"):
+            return None
+        uri = "data:image/png;base64," + _b64.b64encode(raw).decode("ascii")
+        file_to_uri[fname] = uri
+        return uri
+
+    # 1. 经典 1..105 表情：expression_1.png .. expression_105.png
+    for idx, (cn_tag, en_tag, _u) in enumerate(_CLASSIC_WECHAT_EXPRESSIONS, 1):
+        uri = _uri_for(f"expression_{idx}.png")
+        if uri:
+            _RCC_DATA_URI_MAP[cn_tag] = uri
+            _RCC_DATA_URI_MAP[en_tag] = uri
+
+    # 2. 新版 45 个高清微信表情（覆盖 [囧]/[再见]/[抱拳] 及 [烟花]/[旺柴]/[裂开]/[破涕为笑] 等）
+    cfg_raw = _read_rcc_bytes(":/wxemoji/emoji/newemoji-config.xml")
+    if cfg_raw:
+        try:
+            root = ET.fromstring(cfg_raw.decode("utf-8", errors="replace"))
+            for em in root.findall("emoji"):
+                fn = (em.findtext("fileName") or "").strip()
+                if not fn:
+                    continue
+                uri = _uri_for(fn)
+                if not uri:
+                    continue
+                for key_tag in ("key", "cn-value", "qq-value", "en-value", "tw-value"):
+                    val = (em.findtext(key_tag) or "").strip()
+                    if val:
+                        _RCC_DATA_URI_MAP[val] = uri
+        except ET.ParseError:
+            pass
+    return _RCC_DATA_URI_MAP
+
+
+def replace_wechat_text_emojis(text: str) -> str:
+    """将纯文本中的微信 `[表情]` 替换为对应 Unicode Emoji（未知方括号词语原样保留）。"""
+    if not text or "[" not in text:
+        return text or ""
+    return _TEXT_EMOJI_TOKEN_RE.sub(
+        lambda m: _WECHAT_TEXT_UNICODE_MAP.get(m.group(1), m.group(1)),
+        text,
+    )
+
+
+def render_wechat_text_html(text: str, *, size_px: int = 18, preserve_newlines: bool = True) -> str:
+    """将文本安全转义为 HTML，并将微信 `[表情]` 渲染为原版高清 PNG 内联贴图（无 rcc 时回退 Unicode Emoji）。"""
+    if not text:
+        return ""
+    import html as _html
+
+    uri_map = _ensure_wechat_emoji_rcc()
+    escaped = _html.escape(text)
+
+    def _sub(match: re.Match[str]) -> str:
+        raw_token = _html.unescape(match.group(1))
+        uri = uri_map.get(raw_token)
+        if uri:
+            alt = _html.escape(raw_token, quote=True)
+            return (
+                f"<img src='{uri}' width='{size_px}' height='{size_px}' "
+                f"alt='{alt}' title='{alt}' style='vertical-align:-4px;margin:0 1px;'>"
+            )
+        uni = _WECHAT_TEXT_UNICODE_MAP.get(raw_token)
+        return uni if uni is not None else match.group(1)
+
+    rendered = _TEXT_EMOJI_TOKEN_RE.sub(_sub, escaped)
+    if preserve_newlines:
+        rendered = rendered.replace("\n", "<br>")
+    return rendered
