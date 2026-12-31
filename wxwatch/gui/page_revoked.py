@@ -66,7 +66,7 @@ class _DaemonToggleWorker(QThread):
 
 
 class _RevokedQueryWorker(QThread):
-    loaded = Signal(list)
+    loaded = Signal(object)
     failed = Signal(str)
 
     def __init__(self, backend, keyword: str, talker: str | None, type_filter: str | None):

@@ -205,7 +205,7 @@ def test_sanitize_and_parse_sns_xml_with_surrogates_and_livephoto():
     assert item["location"] == "上海 · 外滩"
     assert item["type"] == "live_photo"
     assert len(item["media"]) == 2
-    assert item["media"][0]["url_key"] == 9988
+    assert item["media"][0]["url_key"] == "9988"
     assert "idx=1" in item["media"][0]["full_url"]
     assert item["media"][1]["media_type"] == "video"
     assert item["media"][1]["is_live_photo"] is True
@@ -550,3 +550,96 @@ def test_full_vs_thumb_isolation_link_finder_cards_livephoto_click_and_emojis(mo
     assert opened[0][1] == 1 and opened[0][2]["is_live_photo"] is True
     assert opened[0][3] is not None and opened[0][3][0] == 0
     card.deleteLater()
+
+    # 5. 回归验证：url_key 超过有符号 int64 上限 (> 2^63 - 1) 穿过 Qt 跨线程 QueuedConnection 后，
+    #    点击图片仍须完整保留 64 位无符号密钥并解出高清原图 img_*，绝不溢出为 -1 退化成缩略图！
+    QtCore = pytest.importorskip("PySide6.QtCore")
+    QtGui = pytest.importorskip("PySide6.QtGui")
+    from wxwatch.gui.backend import Backend
+    from wxwatch.gui.page_moments import MomentsPage
+
+    huge_uint64_key = 16474642311461171994  # > 2^63 - 1
+    hd_plain = JPEG_SAMPLE[:-2] + (b"FULL_HD_IMAGE_BYTES" * 300) + b"\xff\xd9"
+    thm_plain = JPEG_SAMPLE
+    hd_cipher = _encrypt_isaac64(hd_plain, huge_uint64_key)
+    thm_cipher = _encrypt_isaac64(thm_plain, huge_uint64_key)
+
+    class _Uint64CdnHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.end_headers()
+            if "/150" in self.path:
+                self.wfile.write(thm_cipher)
+            else:
+                self.wfile.write(hd_cipher)
+
+        def log_message(self, format, *args):
+            pass
+
+    srv64 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Uint64CdnHandler)
+    p64 = srv64.server_address[1]
+    threading.Thread(target=srv64.serve_forever, daemon=True).start()
+    orig_open_url = QtGui.QDesktopServices.openUrl
+    opened_files: list[str] = []
+    try:
+        xml_u64 = (
+            "<SnsDataItem><TimelineObject><id>9090</id><username>wxid_u64</username>"
+            "<nickname>高清测试员</nickname><createTime>1767150000</createTime>"
+            "<ContentObject><type>1</type><mediaList><media><id>90901</id><type>2</type>"
+            f'<url key="{huge_uint64_key}" token="tok" enc_idx="1">http://127.0.0.1:{p64}/mmsns/hd/0</url>'
+            f'<thumb key="{huge_uint64_key}" token="tok" enc_idx="1">http://127.0.0.1:{p64}/mmsns/hd/150</thumb>'
+            "</media></mediaList></ContentObject></TimelineObject></SnsDataItem>"
+        )
+        parsed_u64 = parse_sns_xml(xml_u64, tid=9090)
+        assert parsed_u64 is not None
+        assert parsed_u64["media"][0]["url_key"] == str(huge_uint64_key)
+
+        class _FakeSnsParser:
+            def available(self):
+                return True
+
+            def authors(self):
+                return [{"username": "wxid_u64", "display_name": "高清测试员", "feed_count": 1}]
+
+            def iter_moments(self, **kwargs):
+                import copy
+
+                yield copy.deepcopy(parsed_u64)
+
+        b64 = object.__new__(Backend)
+        b64._sns_parser = _FakeSnsParser()
+        b64._img_keys = (None, None)
+        b64._sns_cache_dir = tmp_path / "u64_snscache"
+
+        class _Main64:
+            backend = b64
+
+        QtGui.QDesktopServices.openUrl = lambda u: (opened_files.append(u.toLocalFile()), True)[1]
+        page64 = MomentsPage(_Main64())
+        page64.on_show()
+        tmr = QtCore.QElapsedTimer()
+        tmr.start()
+        while page64.card_count == 0 and tmr.elapsed() < 3000:
+            _app.processEvents()
+        assert page64.card_count == 1
+
+        # 模拟用户在 GUI 点击该图片格子
+        first_card = next(iter(page64._cards_by_feed.values()))
+        first_card.media_tiles[0].clicked.emit()
+        tmr.restart()
+        while not opened_files and tmr.elapsed() < 4000:
+            _app.processEvents()
+        assert len(opened_files) == 1
+        opened_p = Path(opened_files[0])
+        assert opened_p.name.startswith("img_"), f"Expected full HD img_*, got {opened_p.name}"
+        assert opened_p.read_bytes() == hd_plain
+
+        page64.on_close()
+        page64.close()
+        page64.deleteLater()
+        _app.processEvents()
+    finally:
+        QtGui.QDesktopServices.openUrl = orig_open_url
+        srv64.shutdown()
+        srv64.server_close()

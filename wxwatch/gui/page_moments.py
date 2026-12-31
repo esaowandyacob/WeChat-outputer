@@ -56,57 +56,66 @@ def _rounded_cover_pixmap(
     crop_square: bool = True,
     radius: int = 5,
     overlay_badge: str | None = None,
-) -> QPixmap | None:
-    """加载图片并裁剪/缩放为圆角缩略图（支持在右下角绘制 `▶ 视频` / `LIVE` 角标）。"""
+    dpr: float = 2.0,
+) -> tuple[QPixmap, int, int] | None:
+    """加载图片并按高分屏 DPR 裁剪/缩放为高清圆角缩略图，返回 (pixmap, logical_w, logical_h)。"""
     pm = QPixmap(str(path))
     if pm.isNull():
         return None
+    dpr = max(1.0, float(dpr))
+    target_pw = max(1, int(round(width * dpr)))
+    target_ph = max(1, int(round(height * dpr)))
     if crop_square:
         side = min(pm.width(), pm.height())
         pm = pm.copy((pm.width() - side) // 2, (pm.height() - side) // 2, side, side)
         scaled = pm.scaled(
-            width,
-            height,
+            target_pw,
+            target_ph,
             Qt.AspectRatioMode.IgnoreAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
     else:
         scaled = pm.scaled(
-            width,
-            height,
+            target_pw,
+            target_ph,
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
 
-    w, h = max(1, scaled.width()), max(1, scaled.height())
-    out = QPixmap(w, h)
+    pw, ph = max(1, scaled.width()), max(1, scaled.height())
+    lw = max(1, int(round(pw / dpr)))
+    lh = max(1, int(round(ph / dpr)))
+    out = QPixmap(pw, ph)
     out.fill(Qt.GlobalColor.transparent)
     painter = QPainter(out)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
     clip = QPainterPath()
-    clip.addRoundedRect(QRectF(0, 0, w, h), radius, radius)
+    r_px = radius * dpr
+    clip.addRoundedRect(QRectF(0, 0, pw, ph), r_px, r_px)
     painter.setClipPath(clip)
     painter.drawPixmap(0, 0, scaled)
 
     if overlay_badge:
         font = painter.font()
-        font.setPixelSize(11)
+        font.setPixelSize(int(round(11 * dpr)))
         font.setBold(True)
         painter.setFont(font)
         fm = painter.fontMetrics()
-        bw = fm.horizontalAdvance(overlay_badge) + 12
-        bh = 20
-        bx = max(4, w - bw - 6)
-        by = max(4, h - bh - 6)
+        bw = fm.horizontalAdvance(overlay_badge) + int(round(12 * dpr))
+        bh = int(round(20 * dpr))
+        margin = int(round(6 * dpr))
+        bx = max(4.0, pw - bw - margin)
+        by = max(4.0, ph - bh - margin)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(0, 0, 0, 168))
-        painter.drawRoundedRect(QRectF(bx, by, bw, bh), 9, 9)
+        painter.drawRoundedRect(QRectF(bx, by, bw, bh), 9 * dpr, 9 * dpr)
         painter.setPen(QColor("#FFFFFF"))
         painter.drawText(QRectF(bx, by, bw, bh), Qt.AlignmentFlag.AlignCenter, overlay_badge)
 
     painter.end()
-    return out
+    out.setDevicePixelRatio(dpr)
+    return out, lw, lh
 
 
 class _ClickableMediaTile(QLabel):
@@ -147,20 +156,23 @@ class _ClickableMediaTile(QLabel):
         if not path or not Path(path).is_file():
             self.setText("未缓存")
             return False
-        pm = _rounded_cover_pixmap(
+        dpr = float(self.devicePixelRatioF()) if hasattr(self, "devicePixelRatioF") else 2.0
+        rendered = _rounded_cover_pixmap(
             path,
             self._tile_w,
             self._tile_h,
             crop_square=self._crop_square,
             radius=self._radius,
             overlay_badge=self._badge,
+            dpr=max(2.0, dpr),
         )
-        if pm is None:
+        if rendered is None:
             self.setText("无法预览")
             return False
+        pm, lw, lh = rendered
         self.setText("")
         self.setPixmap(pm)
-        self.setFixedSize(pm.size())
+        self.setFixedSize(lw, lh)
         self.setStyleSheet("background:transparent; border:none;")
         return True
 
@@ -515,7 +527,7 @@ class MomentCardWidget(QFrame):
 
 
 class _AuthorsWorker(QThread):
-    loaded = Signal(list)
+    loaded = Signal(object)
     failed = Signal(str)
 
     def __init__(self, backend, refresh: bool = False):
@@ -533,7 +545,8 @@ class _AuthorsWorker(QThread):
 class _MomentsFeedWorker(QThread):
     """两阶段流式加载：先秒级交付动态卡片列表，再并发联网下载/解密未缓存的九宫格缩略图逐张上屏。"""
 
-    feeds_ready = Signal(int, list)              # generation, items
+    # 必须使用 object 传递 Python 原生列表引用，避免 C++ QVariantMap 将 uint64 溢出篡改为 -1
+    feeds_ready = Signal(int, object)            # generation, items
     thumb_ready = Signal(int, str, int, str)     # generation, feed_id, media_idx, path
     progressed = Signal(int, int, int)           # generation, scanned, matched
     failed = Signal(int, str)                    # generation, err
@@ -680,7 +693,7 @@ class _MediaOpenWorker(QThread):
 
 
 class _MomentsExportWorker(QThread):
-    done = Signal(dict)
+    done = Signal(object)
     scan_progressed = Signal(int, int)
     media_progressed = Signal(int, int)
     failed = Signal(str)

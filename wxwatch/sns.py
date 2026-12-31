@@ -443,6 +443,8 @@ def parse_sns_xml(
                 share_title = m_title
             is_vid = (not is_link_card) and (mtype in (4, 6) or raw_ctype == 15)
 
+            eff_ukey = u_key or enc_key
+            eff_tkey = t_key or enc_key
             item_entry = {
                 "id": mid,
                 "role": "link_cover" if is_link_card else "timeline",
@@ -450,10 +452,11 @@ def parse_sns_xml(
                 "raw_media_type": mtype,
                 "url": url,
                 "full_url": build_sns_cdn_url(url, u_tok, u_eidx),
-                "url_key": u_key or enc_key,
+                # 注意：微信 ISAAC64 密钥为 uint64（常大于 2^63-1），必须以 str 存储避免 Qt QVariant / SQLite 有符号溢出为 -1
+                "url_key": str(eff_ukey) if eff_ukey > 0 else "",
                 "thumb_url": thumb,
                 "full_thumb_url": build_sns_cdn_url(thumb, t_tok, t_eidx),
-                "thumb_key": t_key or enc_key,
+                "thumb_key": str(eff_tkey) if eff_tkey > 0 else "",
                 "md5": u_md5,
                 "video_md5": v_md5,
                 "encrypted": bool((u_key or enc_key or t_key) or enc_val not in ("", "0")),
@@ -498,10 +501,10 @@ def parse_sns_xml(
                             "raw_media_type": _int_or_zero(live_node.findtext("type")) or 6,
                             "url": lu_url,
                             "full_url": build_sns_cdn_url(lu_url, lu_tok, lu_eidx),
-                            "url_key": lu_key,
+                            "url_key": str(lu_key) if lu_key > 0 else "",
                             "thumb_url": thumb,
                             "full_thumb_url": build_sns_cdn_url(thumb, t_tok, t_eidx),
-                            "thumb_key": t_key or enc_key,
+                            "thumb_key": str(eff_tkey) if eff_tkey > 0 else "",
                             "md5": lu_md5,
                             "video_md5": lu_md5,
                             "encrypted": bool(lu_key or (live_node.findtext("enc") or "0").strip() not in ("", "0")),
@@ -528,10 +531,10 @@ def parse_sns_xml(
                             "raw_media_type": 2,
                             "url": cov_url,
                             "full_url": cov_url,
-                            "url_key": 0,
+                            "url_key": "",
                             "thumb_url": cov_url,
                             "full_thumb_url": cov_url,
-                            "thumb_key": 0,
+                            "thumb_key": "",
                             "md5": "",
                             "video_md5": "",
                             "encrypted": False,
@@ -593,10 +596,10 @@ def parse_sns_xml(
                         "raw_media_type": 4,
                         "url": f_vid_url,
                         "full_url": f_vid_url,
-                        "url_key": f_dkey,
+                        "url_key": str(f_dkey) if f_dkey > 0 else "",
                         "thumb_url": best_cover,
                         "full_thumb_url": best_cover,
-                        "thumb_key": 0,
+                        "thumb_key": "",
                         "md5": "",
                         "video_md5": "",
                         "encrypted": bool(f_dkey),
@@ -618,10 +621,10 @@ def parse_sns_xml(
                         "raw_media_type": 2,
                         "url": best_cover,
                         "full_url": best_cover,
-                        "url_key": 0,
+                        "url_key": "",
                         "thumb_url": f_thumb or best_cover,
                         "full_thumb_url": f_thumb or best_cover,
-                        "thumb_key": 0,
+                        "thumb_key": "",
                         "md5": "",
                         "video_md5": "",
                         "encrypted": False,
@@ -845,18 +848,19 @@ def resolve_or_fetch_sns_media(
                 return cached_mp4
         else:
             if kind == "thumb":
-                # 缩略图请求：若本地已有高清原图 img_ 则优先直接用高清图，否则查 thm_
+                # 缩略图请求：优先用高清原图(若已下载)，否则用缩略图
                 for pfx in ("img", "thm"):
                     for ext in (".jpg", ".png", ".webp", ".gif", ".bmp"):
                         cand = cache_dir / f"{pfx}_{stable_id}{ext}"
                         if cand.is_file() and cand.stat().st_size > 0:
                             return cand
             else:
-                # 高清原图请求（kind="full"）：只接受高清 img_ 缓存，绝不返回模糊的 150px thm_ 缩略图！
+                # 高清原图请求（kind="full"）：必须返回高清 img_ 缓存，绝不退回 thm_
                 for ext in (".jpg", ".png", ".webp", ".gif", ".bmp"):
                     cand = cache_dir / f"img_{stable_id}{ext}"
                     if cand.is_file() and cand.stat().st_size > 0:
                         return cand
+                # 明确！如果在 full 请求下没找到 img_，必须清空本次流程的缓存命中纪录，直接走联网拉取，绝不在此阶段返回 thm_
 
         # 2. 检查微信本地目录缓存 (local_path)
         lp_str = med.get("local_path")
@@ -880,7 +884,7 @@ def resolve_or_fetch_sns_media(
 
         if is_video and kind == "full":
             v_url = med.get("full_url") or med.get("url") or ""
-            v_key = int(med.get("url_key") or 0)
+            v_key = _int_or_zero(med.get("url_key"))
             raw, _vcode = _http_download_cdn_ex(v_url, timeout=max(timeout, 28.0))
             if not raw:
                 return None
@@ -890,9 +894,9 @@ def resolve_or_fetch_sns_media(
             return None
 
         t_url = med.get("full_thumb_url") or med.get("thumb_url") or ""
-        t_key = int(med.get("thumb_key") or 0)
+        t_key = _int_or_zero(med.get("thumb_key"))
         f_url = med.get("full_url") or med.get("url") or ""
-        f_key = int(med.get("url_key") or 0)
+        f_key = _int_or_zero(med.get("url_key"))
         is_link_cover = med.get("role") == "link_cover"
 
         # 链接分享卡片（如公众号/网易云音乐/QQ音乐）：其 <url> 常为网页或 MP3 音频流，封面图在 <thumb> 中
